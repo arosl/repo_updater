@@ -6,6 +6,8 @@
 # - parse_graphql_work_items
 # - calculate_item_priority_score
 # - validate_review_plan
+# Schema fixtures are unit evidence; they do not establish approval, physical
+# worktree identity, CLI application or external publication.
 #
 # shellcheck disable=SC1091  # Sourced files checked separately
 # shellcheck disable=SC2034  # STATE_LOCK_FD used by sourced lock helpers
@@ -17,6 +19,13 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 
 source "$SCRIPT_DIR/test_framework.sh"
+
+review_test_script_dir="$SCRIPT_DIR"
+review_test_project_dir="$PROJECT_DIR"
+# shellcheck source=../ru
+source "$PROJECT_DIR/ru"
+SCRIPT_DIR="$review_test_script_dir"
+PROJECT_DIR="$review_test_project_dir"
 
 source_ru_function "parse_graphql_work_items"
 source_ru_function "calculate_item_priority_score"
@@ -35,6 +44,9 @@ source_ru_function "release_state_lock"
 source_ru_function "with_state_lock"
 source_ru_function "write_json_atomic"
 source_ru_function "get_review_state_dir"
+source_ru_function "_is_valid_var_name"
+source_ru_function "_set_out_array"
+source_ru_function "run_parallel_sync"
 
 # Required global for state locking (normally set in ru)
 STATE_LOCK_FD=201
@@ -127,6 +139,63 @@ test_discover_work_items_builds_items_from_fixture() {
     assert_contains "$output" "octo/repo1|pr|7|" "Includes PR 7"
     assert_contains "$output" "octo/repo1|pr|8|" "Includes draft PR 8"
 
+    log_test_pass "$test_name"
+}
+
+test_discover_work_items_repos_pattern_selects_repos() {
+    local test_name="discover_work_items: --repos=PATTERN and positional patterns select which repos are queried"
+    log_test_start "$test_name"
+
+    require_jq_or_skip || return 0
+
+    gh() { :; }
+    get_all_repos() { printf '%s\n' owner/demo-app owner/other acme/demo-lib; }
+    repo_spec_to_github_id() { printf '%s\n' "$1"; }
+    local queried_file
+    queried_file=$(mktemp)
+    # Record the queried repos; answer each with an empty, complete result
+    gh_api_graphql_repo_batch() {
+        printf '%s\n' "$1" | awk 'NF' >> "$queried_file"
+        printf '%s\n' "$1" | jq -Rnc '[inputs | select(length > 0)] | to_entries |
+            {data: (map({key: ("repo\(.key)"), value: {nameWithOwner: .value,
+                issues: {nodes: [], pageInfo: {hasNextPage: false}},
+                pullRequests: {nodes: [], pageInfo: {hasNextPage: false}}}}) | from_entries)}'
+    }
+    local -a items=()
+    local queried
+
+    : > "$queried_file"
+    REVIEW_REPOS_PATTERN='*/demo*'
+    discover_work_items items "all" "" ""
+    queried=$(sort "$queried_file" | paste -sd ' ' -)
+    assert_equals "acme/demo-lib owner/demo-app" "$queried" "Glob */demo* queries only the demo repos"
+
+    : > "$queried_file"
+    REVIEW_REPOS_PATTERN='other'
+    discover_work_items items "all" "" ""
+    queried=$(sort "$queried_file" | paste -sd ' ' -)
+    assert_equals "owner/other" "$queried" "Plain text matches owner/repo as a substring"
+
+    : > "$queried_file"
+    REVIEW_REPOS_PATTERN='demo-app owner/other'
+    discover_work_items items "all" "" ""
+    queried=$(sort "$queried_file" | paste -sd ' ' -)
+    assert_equals "owner/demo-app owner/other" "$queried" "Several patterns select every repo that matches one"
+
+    : > "$queried_file"
+    REVIEW_REPOS_PATTERN='nomatch*'
+    local rc=0
+    discover_work_items items "all" "" "" 2>/dev/null || rc=$?
+    assert_equals "0" "$rc" "A pattern that matches nothing is an empty review, not a failure"
+    assert_equals "" "$(cat "$queried_file")" "No repo is queried when nothing matches"
+
+    : > "$queried_file"
+    REVIEW_REPOS_PATTERN=''
+    discover_work_items items "all" "" ""
+    assert_equals "3" "$(wc -l < "$queried_file" | tr -d ' ')" "No pattern queries every configured repo"
+
+    rm -f "$queried_file"
+    REVIEW_REPOS_PATTERN=''
     log_test_pass "$test_name"
 }
 
@@ -243,10 +312,42 @@ test_calculate_item_priority_score_security_label() {
     local score
     score=$(calculate_item_priority_score "issue" "security" "created" "updated" "false" "octo/repo1" "100")
 
-    # Issue 10 + security 50 + age>60 50 + recency 10 = 120
-    assert_equals "120" "$score" "Security label should get +50 and old bug +50"
+    # Issue 10 + security 150 + age>60 50 + recency 10 = 220
+    assert_equals "220" "$score" "Security label reaches CRITICAL and retains the age bonus"
 
     log_test_pass "$test_name"
+}
+
+test_explicit_critical_labels_survive_recent_review() {
+    log_test_start "Explicit critical/security labels remain CRITICAL for new recently reviewed items"
+    days_since_timestamp() { echo 0; }
+    item_recently_reviewed() { return 0; }
+    local item_type label score level
+    for item_type in issue pr; do
+        for label in security CRITICAL; do
+            score=$(calculate_item_priority_score "$item_type" "$label" created updated true octo/repo1 101)
+            level=$(get_priority_level "$score")
+            assert_equals CRITICAL "$level" "New $item_type with $label remains critical despite recency/draft penalties"
+            assert_exit_code 0 "Critical-only filter retains $item_type with $label" passes_priority_threshold "$level" critical
+        done
+    done
+}
+
+test_priority_keywords_match_complete_labels() {
+    log_test_start "Priority label tokens: negated keywords and debug are not urgent labels"
+    days_since_timestamp() { if [[ "$1" == created ]]; then echo 70; else echo 5; fi; }
+    item_recently_reviewed() { return 1; }
+    local label score
+    for label in non-critical criticality:low security-review-not-needed debug; do
+        score=$(calculate_item_priority_score issue "$label" created updated false octo/repo1 102)
+        assert_equals 20 "$score" "$label is an ordinary label, without a keyword or bug-age boost"
+    done
+    score=$(calculate_item_priority_score issue noncritical,enhancement created updated false octo/repo1 102)
+    assert_equals 30 "$score" "A genuine enhancement retains its boost beside an unrelated label"
+    score=$(calculate_item_priority_score issue bug created updated false octo/repo1 102)
+    assert_equals 100 "$score" "A genuine bug retains its label and old-bug boosts"
+    score=$(calculate_item_priority_score issue enhancement,critical created updated false octo/repo1 102)
+    assert_equals 220 "$score" "A genuine critical token still takes precedence"
 }
 
 test_calculate_item_priority_score_very_old_bug() {
@@ -418,8 +519,9 @@ test_validate_review_plan_unanswered_questions_structurally_valid() {
     local plan_file="$PROJECT_DIR/test/fixtures/plans/unanswered-questions.json"
     assert_file_exists "$plan_file" "Fixture should exist"
 
-    local result
-    result=$(validate_review_plan "$plan_file")
+    local result rc=0
+    result=$(validate_review_plan "$plan_file") || rc=$?
+    assert_equals "0" "$rc" "Unanswered questions must not invalidate the schema"
 
     # Plan with unanswered questions should still be valid structurally
     # but the questions field should be present
@@ -440,8 +542,9 @@ test_validate_review_plan_accepts_valid() {
     local plan_file="$PROJECT_DIR/test/fixtures/plans/valid-plan.json"
     assert_file_exists "$plan_file" "Fixture should exist"
 
-    local result
-    result=$(validate_review_plan "$plan_file")
+    local result rc=0
+    result=$(validate_review_plan "$plan_file") || rc=$?
+    assert_equals "0" "$rc" "Valid plan must return success"
     assert_equals "Valid" "$result" "Valid plan should pass"
 
     log_test_pass "$test_name"
@@ -455,8 +558,9 @@ test_validate_review_plan_rejects_missing_fields() {
     local plan_file="$PROJECT_DIR/test/fixtures/plans/missing-fields.json"
     assert_file_exists "$plan_file" "Fixture should exist"
 
-    local result
-    result=$(validate_review_plan "$plan_file")
+    local result rc=0
+    result=$(validate_review_plan "$plan_file") || rc=$?
+    assert_equals "1" "$rc" "Missing required fields must return failure"
 
     assert_contains "$result" "Missing required fields" "Missing repo should be rejected"
 
@@ -471,8 +575,9 @@ test_validate_review_plan_rejects_invalid_decision() {
     local plan_file="$PROJECT_DIR/test/fixtures/plans/invalid-decision.json"
     assert_file_exists "$plan_file" "Fixture should exist"
 
-    local result
-    result=$(validate_review_plan "$plan_file")
+    local result rc=0
+    result=$(validate_review_plan "$plan_file") || rc=$?
+    assert_equals "1" "$rc" "Invalid decision must return failure"
 
     assert_contains "$result" "Invalid decision values" "Invalid decision should be rejected"
 
@@ -487,8 +592,9 @@ test_validate_review_plan_rejects_invalid_gh_target() {
     local plan_file="$PROJECT_DIR/test/fixtures/plans/invalid-gh-target.json"
     assert_file_exists "$plan_file" "Fixture should exist"
 
-    local result
-    result=$(validate_review_plan "$plan_file")
+    local result rc=0
+    result=$(validate_review_plan "$plan_file") || rc=$?
+    assert_equals "1" "$rc" "Invalid target must return failure"
 
     assert_contains "$result" "Invalid gh_action target format" "Invalid gh target should be rejected"
 
@@ -504,8 +610,9 @@ test_validate_review_plan_rejects_invalid_schema_version() {
     local plan_file="$PROJECT_DIR/test/fixtures/plans/invalid-schema-version.json"
     assert_file_exists "$plan_file" "Fixture should exist"
 
-    local result
-    result=$(validate_review_plan "$plan_file")
+    local result rc=0
+    result=$(validate_review_plan "$plan_file") || rc=$?
+    assert_equals "1" "$rc" "Unsupported schema version must return failure"
 
     assert_contains "$result" "Unsupported schema version" "Invalid schema version should be rejected"
 
@@ -521,8 +628,9 @@ test_validate_review_plan_accepts_large_plan() {
     local plan_file="$PROJECT_DIR/test/fixtures/plans/large-plan.json"
     assert_file_exists "$plan_file" "Fixture should exist"
 
-    local result
-    result=$(validate_review_plan "$plan_file")
+    local result rc=0
+    result=$(validate_review_plan "$plan_file") || rc=$?
+    assert_equals "0" "$rc" "Large plan must return success"
     assert_equals "Valid" "$result" "Large plan should validate"
 
     log_test_pass "$test_name"
@@ -650,14 +758,53 @@ test_write_json_atomic_with_lock() {
 # Run tests
 #------------------------------------------------------------------------------
 
+test_output_array_preserves_values_and_caller_scope() {
+    local -a result=(old stale)
+    local literal='$(printf unexpected-command)'
+    assert_success "Array output assigns to the actual caller variable" _set_out_array result 'space value' '' $'line\nbreak' "$literal"
+    assert_equals 4 "${#result[@]}" "All four exact values remain present"
+    assert_equals 'space value' "${result[0]}" "Spaces remain data"
+    assert_equals '' "${result[1]}" "An explicit empty value remains present"
+    assert_equals $'line\nbreak' "${result[2]}" "Newlines remain data"
+    assert_equals "$literal" "${result[3]}" "Shell-looking bytes remain literal data"
+    assert_fails "Invalid output-variable syntax is refused" _set_out_array 'result[1+2]' changed
+    assert_equals 4 "${#result[@]}" "Rejected variable name preserves the caller array"
+    assert_success "An empty output clears earlier values" _set_out_array result
+    assert_equals 0 "${#result[@]}" "Empty output does not invent an empty-string item"
+}
+
+test_parallel_sync_empty_array_is_actually_empty() {
+    local -a empty_repos=()
+    # A zero-item run needs no result locks, clone helpers or worker state.
+    assert_success "Empty declared input returns without dispatching any worker" run_parallel_sync empty_repos 2
+    assert_success "Unset input likewise contains no phantom repository" run_parallel_sync not_declared 2
+    assert_exit_code 4 "Invalid worker count still refuses even on empty input" run_parallel_sync empty_repos 0
+    assert_fails "Invalid array-reference syntax is refused" run_parallel_sync 'empty_repos[0]' 2
+}
+
+test_discovery_summary_empty_and_sparse_arrays() {
+    local -a empty_items=() sparse_items=([2]='octo/repo1|issue|42|First actual item|bug|created|updated|false' [7]='octo/repo2|pr|9|Second actual item|enhancement|created|updated|false')
+    local output rc=0
+    output=$(show_discovery_summary_json 0 0 0 0 0 0 0 5 empty_items) || rc=$?
+    assert_equals 0 "$rc" "Declared empty input has a successful JSON summary"
+    assert_success "Empty JSON contains zero actual items" jq -e '.total == 0 and .top_items == []' <<< "$output"
+    output=$(show_discovery_summary_json 2 1 1 0 0 2 0 5 sparse_items)
+    assert_success "Sparse caller input preserves both actual items in order" jq -e '[.top_items[].number] == [42,9] and [.top_items[].repo] == ["octo/repo1","octo/repo2"]' <<< "$output"
+    assert_success "ANSI summary accepts the actual empty caller input" show_discovery_summary_ansi 0 0 0 0 0 0 0 5 empty_items
+    assert_fails "Malformed reference refuses before summary output" show_discovery_summary_json 0 0 0 0 0 0 0 5 'empty_items[0]'
+}
+
 run_test test_parse_graphql_work_items_filters_archived_and_fork
 run_test test_parse_graphql_work_items_empty_response_returns_empty
 run_test test_discover_work_items_builds_items_from_fixture
 run_test test_discover_work_items_handles_empty_graphql_response
+run_test test_discover_work_items_repos_pattern_selects_repos
 run_test test_calculate_item_priority_score_components
 run_test test_calculate_item_priority_score_recent_review_penalty
 run_test test_calculate_item_priority_score_draft_pr_penalty
 run_test test_calculate_item_priority_score_security_label
+run_test test_explicit_critical_labels_survive_recent_review
+run_test test_priority_keywords_match_complete_labels
 run_test test_calculate_item_priority_score_very_old_bug
 run_test test_calculate_item_priority_score_stale_feature
 run_test test_calculate_item_priority_score_clamps_to_zero
@@ -677,6 +824,9 @@ run_test test_get_review_plan_json_summary_is_parseable
 run_test test_get_review_plan_json_summary_reports_error_for_invalid_plan
 run_test test_archive_review_plan_copies_into_state_dir
 run_test test_write_json_atomic_with_lock
+run_test test_output_array_preserves_values_and_caller_scope
+run_test test_parallel_sync_empty_array_is_actually_empty
+run_test test_discovery_summary_empty_and_sparse_arrays
 
 print_results
 exit "$(get_exit_code)"

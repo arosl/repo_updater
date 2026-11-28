@@ -49,8 +49,13 @@ source <(sed -n '/^write_result()/,/^}/p' "$PROJECT_DIR/ru")
 source <(sed -n '/^get_repo_log_path()/,/^}/p' "$PROJECT_DIR/ru")
 source <(sed -n '/^is_git_repo()/,/^}/p' "$PROJECT_DIR/ru")
 source <(sed -n '/^repo_is_dirty()/,/^}/p' "$PROJECT_DIR/ru")
+source <(sed -n '/^_ru_input_bytes()/,/^}/p' "$PROJECT_DIR/ru")
+source <(sed -n '/^run_with_input()/,/^}/p' "$PROJECT_DIR/ru")
 source <(sed -n '/^get_repo_status()/,/^}/p' "$PROJECT_DIR/ru")
 source <(sed -n '/^setup_git_timeout()/,/^}/p' "$PROJECT_DIR/ru")
+source <(sed -n '/^run_network_command()/,/^}/p' "$PROJECT_DIR/ru")
+source <(sed -n '/^repo_matches_requested_ref()/,/^}/p' "$PROJECT_DIR/ru")
+source <(sed -n '/^checkout_requested_ref()/,/^}/p' "$PROJECT_DIR/ru")
 source <(sed -n '/^is_timeout_error()/,/^}/p' "$PROJECT_DIR/ru")
 source <(sed -n '/^do_pull()/,/^}/p' "$PROJECT_DIR/ru")
 source <(sed -n '/^do_fetch()/,/^}/p' "$PROJECT_DIR/ru")
@@ -369,6 +374,107 @@ test_do_pull() {
     fi
 
     cleanup_test_env
+}
+
+#==============================================================================
+# Tests: explicit branch/tag pins
+#==============================================================================
+
+test_requested_pin_never_restores_a_tracked_path() {
+    echo "Testing missing ref with a tracked filename..."
+    setup_test_env
+    local remote dev_dir work_dir before_head rc=0
+    remote=$(create_remote_repo pin-path)
+    dev_dir="$TEMP_DIR/dev"
+    work_dir="$PROJECTS_DIR/pin-path"
+    init_repo_with_commit "$remote" "$dev_dir"
+    git clone "$remote" "$work_dir" >/dev/null 2>&1
+    before_head=$(git -C "$work_dir" rev-parse HEAD)
+
+    # file.txt exists, but neither a branch nor a tag has that name. A plain
+    # checkout accepts it as a path and would silently discard this edit.
+    printf 'keep this uncommitted content\n' >> "$work_dir/file.txt"
+    local before_content
+    before_content=$(cat "$work_dir/file.txt")
+    do_pull "$work_dir" pin-path ff-only false file.txt || rc=$?
+    assert_equals 1 "$rc" "A tracked path cannot satisfy a missing branch pin"
+    assert_equals main "$(git -C "$work_dir" symbolic-ref --short HEAD)" "Missing pin leaves the branch unchanged"
+    assert_equals "$before_head" "$(git -C "$work_dir" rev-parse HEAD)" "Missing pin leaves HEAD unchanged"
+    assert_equals "$before_content" "$(cat "$work_dir/file.txt")" "Missing pin preserves uncommitted file bytes"
+    assert_contains "$(cat "$RESULTS_FILE")" '"status":"branch_error"' "Missing pin records a typed branch failure"
+
+    # A genuine branch with the same name as the file remains valid.
+    git -C "$remote" branch file.txt "$before_head"
+    git -C "$work_dir" fetch origin >/dev/null 2>&1
+    rc=0
+    checkout_requested_ref "$work_dir" file.txt || rc=$?
+    assert_equals 0 "$rc" "A genuine origin branch may share a tracked filename"
+    assert_equals file.txt "$(git -C "$work_dir" symbolic-ref --short HEAD)" "Remote branch becomes the selected local branch"
+    assert_equals origin/file.txt "$(git -C "$work_dir" rev-parse --abbrev-ref '@{u}')" "Selected remote branch tracks origin"
+    assert_equals "$before_content" "$(cat "$work_dir/file.txt")" "Valid same-commit branch retains local edits"
+
+    git -C "$work_dir" tag file.txt "$before_head"
+    rc=0
+    checkout_requested_ref "$work_dir" file.txt || rc=$?
+    assert_equals 0 "$rc" "A branch remains valid when a tag shares its name"
+    assert_equals refs/heads/file.txt "$(git -C "$work_dir" symbolic-ref HEAD)" "Ambiguous short ref names still select the branch"
+
+    git -C "$work_dir" tag exact-pin "$before_head"
+    rc=0
+    checkout_requested_ref "$work_dir" exact-pin || rc=$?
+    assert_equals 0 "$rc" "Explicit tag selection succeeds"
+    assert_equals "$before_head" "$(git -C "$work_dir" rev-parse HEAD)" "Tag selection uses the exact commit"
+    if git -C "$work_dir" symbolic-ref --quiet HEAD >/dev/null 2>&1; then
+        fail "Tag selection must detach HEAD"
+    else
+        pass "Tag selection detaches HEAD"
+    fi
+    assert_equals "$before_content" "$(cat "$work_dir/file.txt")" "Tag selection preserves compatible local edits"
+    cleanup_test_env
+}
+
+test_pin_worker_routes_and_propagates_pull_failure() {
+    # Controlled dispatch coverage complements the real-Git full CLI matrix.
+    # Run doubles in a subshell so later integration tests retain real helpers.
+    if (
+        source <(sed -n '/^process_single_repo_worker()/,/^}/p' "$PROJECT_DIR/ru")
+        ru_probe_checkout="$PROJECT_DIR"
+        resolve_repo_spec() {
+            printf -v "$4" '%s' https://github.com/owner/repo
+            printf -v "$5" '%s' "$ru_probe_requested"
+            printf -v "$6" '%s' ''
+            printf -v "$7" '%s' "$ru_probe_checkout"
+            printf -v "$8" '%s' owner/repo
+        }
+        write_result() { :; }
+        is_git_repo() { return 0; }
+        check_remote_mismatch() { return 1; }
+        get_repo_status() { printf 'STATUS=no_upstream DIRTY=%s\n' "$ru_probe_dirty"; }
+        repo_matches_requested_ref() { [[ "$ru_probe_matches" == true ]]; }
+        git() { return "$ru_probe_symbolic_rc"; }
+        do_pull() { return "$ru_probe_pull_rc"; }
+        do_clone() { printf 'Unexpected clone route in pin dispatch test\n' >&2; return 99; }
+        while IFS='|' read -r ru_probe_requested ru_probe_matches ru_probe_dirty ru_probe_symbolic_rc ru_probe_pull_rc ru_probe_autostash ru_probe_expected; do
+            ru_probe_output=$(process_single_repo_worker owner/repo "$ru_probe_checkout" flat ff-only "$ru_probe_autostash" false false false)
+            if [[ "$ru_probe_output" != "$ru_probe_expected" ]]; then
+                printf 'Pin dispatch expected %s, got %s\n' "$ru_probe_expected" "$ru_probe_output" >&2
+                exit 1
+            fi
+        done < <(printf '%s\n' \
+            'next-pin|false|false|1|0|false|OK:updated:owner/repo' \
+            'next-pin|true|false|1|0|false|OK:current:owner/repo' \
+            'next-pin|true|false|1|42|false|FAIL:failed:owner/repo' \
+            'next-pin|false|false|1|42|false|FAIL:failed:owner/repo' \
+            '|false|false|1|0|false|CONFLICT:no_upstream:owner/repo' \
+            'next-pin|true|false|0|0|false|CONFLICT:no_upstream:owner/repo' \
+            'next-pin|false|false|0|0|false|CONFLICT:no_upstream:owner/repo' \
+            'next-pin|false|true|0|0|true|CONFLICT:no_upstream:owner/repo' \
+            'next-pin|false|true|1|0|false|CONFLICT:dirty:owner/repo')
+    ); then
+        pass "Pinned worker routes valid changes and preserves failures/dirty/upstream conflicts (9 controlled cases)"
+    else
+        fail "Pinned worker dispatch or pull failure propagation"
+    fi
 }
 
 #==============================================================================
@@ -1085,6 +1191,10 @@ echo ""
 
 # Pull tests
 test_do_pull
+echo ""
+
+test_requested_pin_never_restores_a_tracked_path
+test_pin_worker_routes_and_propagates_pull_failure
 echo ""
 
 # Fetch tests

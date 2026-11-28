@@ -1,7 +1,7 @@
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.2.0-blue?style=for-the-badge" alt="Version" />
+  <img src="https://img.shields.io/badge/version-1.7.1-blue?style=for-the-badge" alt="Version" />
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-blueviolet?style=for-the-badge" alt="Platform" />
-  <img src="https://img.shields.io/badge/shell-Bash%204.0+-purple?style=for-the-badge" alt="Shell" />
+  <img src="https://img.shields.io/badge/shell-Bash%204.4+-purple?style=for-the-badge" alt="Shell" />
   <img src="https://img.shields.io/badge/license-MIT-green?style=for-the-badge" alt="License" />
 </p>
 
@@ -58,6 +58,10 @@ ru sync --dry-run --json
 
 # Status only (no fetch)
 ru status --no-fetch --json
+
+# Same envelope as TOON, which uses fewer tokens (needs toon_rust's `toon` CLI,
+# or `tru` before v0.2; without one, ru warns and prints JSON)
+ru status --no-fetch --format toon
 
 # Machine-readable CLI documentation
 ru robot-docs                   # All topics as JSON
@@ -445,17 +449,28 @@ source ~/.zshrc
 
 ```bash
 # Custom install directory
-DEST=/opt/bin curl -fsSL .../install.sh | bash
+curl -fsSL .../install.sh | DEST=/opt/bin bash
 
 # System-wide installation (requires sudo)
-RU_SYSTEM=1 curl -fsSL .../install.sh | bash
+curl -fsSL .../install.sh | RU_SYSTEM=1 bash
 
 # Install specific version
-RU_VERSION=1.0.0 curl -fsSL .../install.sh | bash
+curl -fsSL .../install.sh | RU_VERSION=1.0.0 bash
 
 # Install from main branch (not recommended for production)
-RU_UNSAFE_MAIN=1 curl -fsSL .../install.sh | bash
+curl -fsSL .../install.sh | RU_UNSAFE_MAIN=1 bash
 ```
+
+Release installation requires a matching SHA256 entry and either `sha256sum`
+or `shasum`. Missing assets, checksums, or verification tools fail installation;
+they never select mutable `main` automatically. `RU_UNSAFE_MAIN=1` explicitly
+opts into an unverified development script.
+
+The curl-to-Bash bootstrap trusts the HTTPS installer download. Its optional
+self-refresh also downloads the installer from mutable `main`; that installer
+is not authenticated by the release checksum. Release checksum verification
+applies to the installed `ru` asset. Set `RU_INSTALLER_NO_SELF_REFRESH=1` to
+keep the installer bytes you downloaded.
 
 </details>
 
@@ -499,7 +514,7 @@ ru [command] [options]
 | `agent-sweep` | Orchestrate AI agents across dirty repos |
 | `ai-sync` | Auto-commit dirty repos using AI agents (via ntm) |
 | `dep-update` | AI-powered dependency updates across repos |
-| `import` | Import repos from GitHub stars or org |
+| `import` | Import repos from files, your GitHub stars, an org or a user |
 | `robot-docs` | Machine-readable CLI documentation (JSON) |
 
 ### Global Options
@@ -524,7 +539,7 @@ ru [command] [options]
 | `--rebase` | Use `git pull --rebase` instead of merge |
 | `--dry-run` | Show what would happen without making changes |
 | `--dir PATH` | Override projects directory |
-| `--parallel N`, `-j N` | Sync N repos concurrently (default: 1) |
+| `--parallel N`, `-j N` | Sync N repos concurrently (default: 4) |
 | `--timeout SECONDS` | Network timeout for slow operations (default: 30) |
 | `--resume` | Resume an interrupted sync from where it left off |
 | `--restart` | Discard interrupted sync state and start fresh |
@@ -543,9 +558,10 @@ ru sync owner/repo1 owner/repo2 https://github.com/owner/repo3
 **`ru add`**
 | Flag | Description |
 |------|-------------|
-| `--private` | Add to private repos list |
 | `--public` | Add to public repos list (default) |
+| `--private` | Add to private repos list |
 | `--from-cwd` | Detect repo from current directory's git remote |
+| `--group NAME` | Clone into a `NAME/` subfolder of the layout path |
 
 **`ru remove`**
 | Flag | Description |
@@ -590,13 +606,14 @@ ru sync owner/repo1 owner/repo2 https://github.com/owner/repo3
 |------|-------------|
 | `--plan` | Discovery mode: find work items and plan review (default) |
 | `--apply` | Apply mode: process approved changes from a previous plan |
+| `--dashboard` | Launch interactive review dashboard TUI (TTY required) |
 | `--dry-run` | Show what would be discovered without starting sessions |
 | `--status` | Show current review state without running discovery |
 | `--analytics` | Display analytics dashboard for past reviews |
 | `--basic` | Use basic TUI instead of terminal multiplexer |
 | `--mode=MODE` | Session driver: `auto`, `ntm`, or `local` |
 | `--parallel N`, `-j N` | Run N review sessions concurrently (default: 4) |
-| `--repos=PATTERN` | Filter repos by pattern (glob or regex) |
+| `--repos=PATTERN` | Filter repos: a glob (`*`, `?`, `[`) matches the repo name or owner/repo; plain text matches as a substring |
 | `--priority=LEVEL` | Minimum priority threshold: `critical`, `high`, `normal`, `low`, `all` |
 | `--skip-days=N` | Skip items reviewed within N days (default: 7) |
 | `--max-repos=N` | Limit number of repos to review (cost budget) |
@@ -608,17 +625,20 @@ ru sync owner/repo1 owner/repo2 https://github.com/owner/repo3
 | Flag | Description |
 |------|-------------|
 | `--stars` | Import from your GitHub stars |
-| `--org=NAME` | Import from an organization |
-| `--user=NAME` | Import from a user's repos |
-| `--limit=N` | Maximum repos to import |
-| `--private` | Add to private repos list |
+| `--org=NAME` | Import from an organization (repeatable) |
+| `--user=NAME` | Import from a user's repos (repeatable) |
+| `--limit=N` | Read at most N repos from each GitHub source |
+| `--public` | Force all imported repos into the public list |
+| `--private` | Force all imported repos into the private list |
+| `--dry-run` | Preview import without modifying config |
 
 **`ru agent-sweep`**
 | Flag | Description |
 |------|-------------|
 | `--dry-run` | Preview which repos would be processed |
 | `--parallel N`, `-jN` | Process N repos concurrently (default: 1) |
-| `--repos=PATTERN` | Filter repos by glob pattern |
+| `--repos=PATTERN` | Filter repos by glob pattern (plain text matches as a substring) |
+| `--show-denylist` | List the active denylist patterns and exit |
 | `--with-release` | Include release step after commit |
 | `--resume` | Resume an interrupted sweep |
 | `--restart` | Clear previous state and start fresh |
@@ -631,8 +651,21 @@ ru sync owner/repo1 owner/repo2 https://github.com/owner/repo3
 | `--phase2-timeout=N` | Phase 2 timeout in seconds (default: 600) |
 | `--phase3-timeout=N` | Phase 3 timeout in seconds (default: 300) |
 | `--json` | Output results as JSON |
+| `--max-file-mb=N` | Max staged file size in MB |
 | `--verbose`, `-v` | Verbose output |
 | `--debug`, `-d` | Debug output (implies verbose) |
+
+**`ru ai-sync`**
+| Flag | Description |
+|------|-------------|
+| `--dry-run` | Preview dirty repos without starting AI sessions |
+| `--include=PATTERN` | Only process matching repos (glob or plain-text substring) |
+| `--exclude=PATTERN` | Skip matching repos (glob or plain-text substring) |
+| `--timeout=SEC` | Per-repo timeout in seconds (default: 600) |
+| `--no-push` | Commit changes but don't push to remote |
+| `--agent=TYPE` | Agent type: `claude` (default), `codex`, `gemini`, `antigravity` |
+| `--no-untracked` | Ignore untracked files when scanning for dirty repos |
+| `--sequential` | Process repositories sequentially (default) |
 
 **`ru dep-update`**
 | Flag | Description |
@@ -646,7 +679,7 @@ ru sync owner/repo1 owner/repo2 https://github.com/owner/repo3
 | `--max-fix-attempts=N` | Max fix iterations per dependency (default: 5) |
 | `--no-push` | Commit changes but don't push to remote |
 | `--repo=PATH` | Process single repo only (default: all repos) |
-| `--agent=TYPE` | Agent type: `claude` (default), `codex`, `gemini` |
+| `--agent=TYPE` | Agent type: `claude` (default), `codex`, `gemini`, `antigravity` |
 | `--timeout=SEC` | Per-repo timeout in seconds (default: 900) |
 
 ---
@@ -978,6 +1011,10 @@ TIMEOUT=60
 # Environment variable
 export RU_TIMEOUT=60
 ```
+
+Timeout precedence is CLI `--timeout`, then `RU_TIMEOUT`, then `GIT_TIMEOUT`,
+then the config file's `TIMEOUT`, then the 30-second default. The selected value
+bounds the entire clone, fetch, or pull command, including a stalled subprocess.
 
 **Advanced tuning via git environment:**
 
@@ -1477,7 +1514,7 @@ ru uses a multi-factor scoring system to prioritize work items intelligently:
 | Factor | Points | Logic |
 |--------|--------|-------|
 | **Type** | 0-20 | PRs: +20, Issues: +10, Draft PRs: -15 |
-| **Labels** | 0-50 | security/critical: +50, bug/urgent: +30, enhancement: +10 |
+| **Labels** | 0-150 | security/critical: +150, bug/urgent: +30, enhancement: +10 |
 | **Age (bugs)** | 0-50 | >60 days: +50, >30 days: +30, >14 days: +15 |
 | **Age (features)** | -10 to 0 | Very old (>180 days): -10 (likely stale) |
 | **Recency** | 0-15 | Updated <3 days: +15, <7 days: +10 |
@@ -1486,10 +1523,19 @@ ru uses a multi-factor scoring system to prioritize work items intelligently:
 **Priority levels:**
 | Score | Level | Meaning |
 |-------|-------|---------|
-| ≥150 | CRITICAL | Security issues, long-standing bugs |
+| ≥150 | CRITICAL | Items labelled security or critical |
 | ≥100 | HIGH | Bugs, urgent items |
 | ≥50 | NORMAL | Regular features and issues |
 | <50 | LOW | Backlog items |
+
+Security and critical labels keep a minimum score of 150 even when recently
+reviewed. Discovery follows all issue, PR and label pages before filtering and
+ranking. `--max-repos` selects the highest-priority repositories and retains all
+matching items in each selected repository. An API or pagination failure fails
+discovery rather than reporting a complete empty backlog.
+Pagination uses `gh api --paginate` and the existing `jq` dependency; newer
+GitHub CLI options are not required. Priority keywords match complete label
+names, so labels such as `non-critical` do not become critical reports.
 
 ### Session Drivers
 
@@ -1782,26 +1828,77 @@ owner/repo/pull/5 → repo: owner/repo, type: pr, number: 5
 
 Configure review behavior with policy files:
 
-```bash
-# ~/.config/ru/review/policy.json
-{
-  "REVIEW_LINT_REQUIRED": true,
-  "REVIEW_SECRET_SCAN": true,
-  "REVIEW_ALLOW_PUSH": false,
-  "REVIEW_REQUIRE_APPROVAL": true,
-  "REVIEW_SKIP_PRS": false,
-  "REVIEW_DEEP_MODE": false
-}
+```ini
+# ~/.config/ru/review-policies.d/_default
+REQUIRE_TESTS=true
+REQUIRE_LINT=true
+REVIEW_ALLOW_PUSH=false
+REVIEW_REQUIRE_APPROVAL=true
+TEST_COMMAND=make test
+LINT_COMMAND=make lint
 ```
+
+Policies use `KEY=VALUE` lines. Copy the generated `_default.example` to
+`_default` to activate it. Repository policies such as `owner_repo` override
+defaults; glob filenames such as `owner_*` apply between defaults and exact
+matches. Test and lint commands override automatic detection. Every executed
+nonzero command blocks application, including exit 2 and timeout exits; absent
+optional runners report `ran: false`. `REQUIRE_TESTS` and `REQUIRE_LINT` also
+block application when the corresponding runner is absent. Secret scanning
+always runs during application.
+
+Application checks the plan against the selected run's saved mapping and the
+physical worktree. A plan with code changes must include the original
+`git.base_sha`, branch, base ref, and every full candidate commit SHA in reverse
+topological order. A comment-only plan may omit the optional `git` section;
+any supplied identity fields must still match, and unreported commits are refused.
+Changed base branches, missing commits, foreign worktrees and malformed plans
+are refused before test commands or publication.
+Preparation also stores the original mapping as a Git object referenced under
+`refs/ru/review-mappings/`; editing the JSON mapping cannot redirect that run.
+The mapping binds a fully qualified branch or tag ref, or a resolved commit pin,
+and the effective origin push URLs. Tag and commit pins support comment-only
+reviews; code publication requires a branch base and preserves immutable pins.
+Changing a push URL or its rewrite rules requires a newly prepared review.
+Publication explicitly pushes only the validated candidate to its base branch
+on `origin`, regardless of `push.default` or `remote.origin.push` settings.
+Each prepared receiver uses a frozen transport destination. Its unpublished
+history is scanned, its advertised branch tip is checked before transfer, and
+the actual receiver is verified afterward. A late remote configuration change
+cannot redirect that push; changed identity still blocks subsequent actions.
+Issue close actions accept `completed` or `not_planned`; `ru` supplies the
+corresponding native CLI argument. PR close reasons remain descriptive comments,
+and label actions remain limited to issues. Application rejects PR labels and
+merges before running gates or any GitHub action.
+
+`REVIEW_REQUIRE_APPROVAL=true` is enforced for application, including GitHub
+actions without code changes. Interactive `ru review --apply` displays the
+plan and asks for approval; the decision is saved in
+`.ru/review-approval.json` and bound to the plan content and candidate HEAD.
+Changing either requires fresh approval. `--push` does not grant approval.
+Approval fingerprints require `sha256sum` or `shasum` and use SHA-256.
+Non-interactive application requires an existing matching approval or an
+explicit applicable `REVIEW_REQUIRE_APPROVAL=false` policy. Recomputed gate
+reports do not invalidate approval; edits to reviewed actions or decisions do.
+Application rechecks identity and approval before each GitHub action. If the
+plan changes mid-application, remaining actions stop and the run reports failure;
+already completed actions retain their idempotence records.
+`review --apply --dry-run` validates identity without running gates or mutations.
+`review --apply --json` emits the common envelope with per-repository exit codes,
+the run ID and a summary; refused applications include their actual nonzero result.
 
 | Policy | Default | Description |
 |--------|---------|-------------|
-| `REVIEW_LINT_REQUIRED` | `true` | Run linters before applying |
-| `REVIEW_SECRET_SCAN` | `true` | Scan for secrets in changes |
-| `REVIEW_ALLOW_PUSH` | `false` | Allow pushing without `--push` |
+| `REQUIRE_TESTS` | `false` | Require a configured or detected test runner |
+| `REQUIRE_LINT` | `false` | Require a configured or detected linter |
+| `TEST_COMMAND` | auto-detect | Override the test command |
+| `LINT_COMMAND` | auto-detect | Override the lint command |
+| `REVIEW_ALLOW_PUSH` | `false` | Permit pushing when `--push` is also supplied |
 | `REVIEW_REQUIRE_APPROVAL` | `true` | Require explicit approval |
-| `REVIEW_SKIP_PRS` | `false` | Skip PRs (issues only) |
-| `REVIEW_DEEP_MODE` | `false` | Enable deep analysis |
+| `BASE_PRIORITY` | `0` | Adjust repository priority |
+| `LABEL_PRIORITY_BOOST` | empty | Comma-separated label priority adjustments |
+| `MAX_PARALLEL_AGENTS` | `4` | Repository session limit |
+| `SKIP_PATTERNS` | empty | File patterns for automated review to skip |
 
 ### GraphQL Batch Querying
 
@@ -1959,7 +2056,7 @@ Before applying changes, ru runs automated quality gates to catch issues early:
 | Project Type | Test Command | Lint Command |
 |--------------|--------------|--------------|
 | npm/yarn | `npm test` / `yarn test` | `npm run lint` / `eslint` |
-| Cargo (Rust) | `cargo test` | `cargo clippy` |
+| Cargo (Rust) | `cargo test --workspace` | `cargo clippy` |
 | Go | `go test ./...` | `golangci-lint run` |
 | Python | `pytest` / `python -m pytest` | `ruff check` / `flake8` |
 | Makefile | `make test` | `make lint` |
@@ -2148,10 +2245,13 @@ Each repository goes through a structured three-phase workflow that separates pl
 - Optionally pushes to remote
 
 **Phase 3: Release** (`--phase3-timeout`, default 300s, requires `--with-release`)
-- Analyzes commit history since last tag
-- Determines appropriate version bump (patch/minor/major)
-- Creates git tag and optionally GitHub release
-- Respects per-repo release strategy configuration
+- The agent proposes a version, tag, changelog entry, version files and checks; a null version means no release
+- ru commits the version-file edits and the changelog entry together as `chore(release): <tag>`, touching no other path
+- Requested checks (`tests`, `lint`, `secrets`) run on a clean checkout of that commit; `secrets` scans every file in it, and a failure publishes nothing
+- The branch and an annotated tag are pushed to the receivers commit plans use, and each receiver is re-read afterwards
+- `auto` and `gh-release` then create the GitHub release with `--verify-tag`; `ci` waits for the commit's Actions runs (failing at once when the commit has no workflows) and `checksums` downloads the assets and checks each against its SHA-256 file (signature files such as `.minisig` are exempt)
+- Progress is recorded in `.git/ru-release/<tag>.json`, so rerunning a failed release continues it without a second commit, tag or release
+- Respects per-repo release strategy configuration (`never`, `auto`, `tag-only`, `gh-release`)
 
 **Execution modes:**
 
@@ -2271,22 +2371,55 @@ Before executing any commit or release plan, ru validates the AI-generated JSON 
 
 **Validation checks for commit plans:**
 
+Commit plans use a private Git index containing only the named paths. Unrelated
+staged changes and worktree bytes survive successful commits; conflicting staging
+on a planned path is refused. Validation binds the complete candidate tree and
+HEAD, and is repeated before each commit and publication. Normal project hooks
+still run; a pre-commit hook that changes the candidate stops the commit.
+
+`commit-sweep --execute` uses the same executor and leaves existing staged work
+alone. `--respect-staging` explicitly adds a staged group using its exact index
+blobs; a different unstaged version stays in the worktree. In JSON mode, dry runs
+count planned commits and executed runs count commits actually created.
+
+File policies and secret scans inspect the exact Git blobs, including planned
+untracked files. Publication scans every unpublished commit, so removing a secret
+from the final tree does not hide it in earlier history. `--secret-scan=block`
+stops findings, malformed scanner responses and execution errors; `warn` permits
+them with diagnostics, while `none` explicitly skips secret scanning.
+Ranges are derived from each effective push URL, including a separate `pushurl`;
+all receivers must pass before the first push. Changed destinations or receiver
+heads revoke the publication check, and successful pushes are verified at the
+actual receivers.
+Commit publication honors `branch.<name>.pushRemote` and `remote.pushDefault`
+before the fetch remote. A triangular workflow publishes the current branch to
+its push remote. Central plans explicitly publish their configured upstream
+branch; `push.default=current` selects the current branch instead.
+Repeated effective push URLs are checked and published once without changing
+the repository configuration. Matching or multi-ref settings cannot include
+unrelated branches in the planned publication.
+
 | Check | Validation | Failure Behavior |
 |-------|------------|------------------|
 | JSON structure | Valid JSON between `---PLAN-START---` and `---PLAN-END---` markers | Reject plan |
-| Required fields | `files` array, `commit_message` string | Reject plan |
-| File existence | Each file in `files[]` exists in working tree | Warn, filter out missing |
-| Denylist compliance | No file matches denylist patterns | Block file, continue with rest |
+| Required fields | Nonempty `commits` array with `message` and `files`; optional boolean `push` and per-commit `source` (`worktree` or `index`) | Reject plan |
+| File existence | Each planned path exists or represents a tracked deletion | Reject missing paths |
+| Denylist compliance | No planned file matches denylist patterns | Reject plan |
 | Commit message format | Non-empty, reasonable length | Reject if empty |
 
 **Validation checks for release plans:**
 
 | Check | Validation | Failure Behavior |
 |-------|------------|------------------|
-| Version format | Matches semver (X.Y.Z) | Reject plan |
-| Tag availability | Tag doesn't already exist | Reject plan |
-| Release strategy | Matches configured strategy | Adjust to match |
-| Changelog presence | Release notes provided | Warn, use default |
+| Version format | Matches semver (X.Y.Z), or null for no release | Reject plan |
+| Tag | Names the version (`1.2.0` or `v1.2.0`); not already local or on a receiver, unless it is this release resuming | Reject plan |
+| Version files | Tracked regular files whose new text is the version; the old text must be found on exactly one declaring line (a VERSION file's content, a JSON `"version"` key, a TOML `[package]`/`[project]` version, or else one whole-word match) | Reject plan, files unchanged |
+| VERSION file | A tracked top-level `VERSION` must already name the version or be listed in `version_files` | Reject plan |
+| Uncommitted edits | Version files and the changelog must have no uncommitted changes | Reject plan |
+| Checks | Only `tests`, `lint`, `secrets`, `ci`, `checksums`; `checksums` needs a GitHub release, and `ci`, `checksums` and `gh-release` need `gh` | Reject plan |
+| Release strategy | `never`, `auto`, `tag-only` or `gh-release` | `never` skips; anything else is rejected |
+| Changelog entry | Must name the version; it is added above the newest release section (below `## [Unreleased]`) of `CHANGELOG.md`, or of the plan's `changelog`, which is created if missing and may not lie behind a symbolic link | Reject plan if it omits the version; no entry means no changelog change |
+| Release assets | Plan `files` must be relative, not denied, and not reached through a symbolic link | Reject plan |
 
 **Why structured output with markers?**
 
@@ -2467,20 +2600,21 @@ git rebase origin/main  # Or merge
 
 ## 🤖 AI Sync
 
-The `ai-sync` subcommand automatically commits uncommitted changes across repositories using AI agents. It scans for dirty repos, launches an AI agent per repo (via ntm), and the agent reads project context, reviews changes, creates logical commits, and pushes.
+The `ai-sync` subcommand scans for dirty repositories and launches the selected AI agent through ntm to read project context and create logical commits. ru then inspects the resulting Git state and publishes the validated revision when publication is requested.
 
 ### Prerequisites
 
 - **ntm** (Named Tmux Manager) - for session orchestration
 - **claude-code**, **codex**, or **gemini** CLI - for AI agent execution
+- **tmux** and **jq** - for session ownership checks and typed results
 
 ### Usage
 
 ```bash
 ru ai-sync                        # Process all dirty repos
 ru ai-sync --dry-run              # Show what would be processed
-ru ai-sync --include=my-project   # Only process matching repos
-ru ai-sync --exclude=test-*       # Skip matching repos
+ru ai-sync --include=my-project   # Only process repos whose path contains this
+ru ai-sync --exclude='test-*'     # Skip repos whose name matches this glob
 ru ai-sync --timeout=1200         # Allow 20 minutes per repo
 ru ai-sync --no-push              # Commit but don't push
 ru ai-sync --agent=codex          # Use a different AI agent
@@ -2494,13 +2628,24 @@ ru ai-sync --no-untracked         # Ignore untracked files
 3. The agent reads `AGENTS.md` and `README.md` to understand the project
 4. Reviews all changes and groups them into logical commits
 5. Creates detailed commit messages explaining the changes
-6. Pushes to the remote (unless `--no-push` is specified)
+6. ru confirms that the original branch and history were preserved, the final candidate retains the original dirty working versions, and no tracked or untracked work remains
+7. Unless `--no-push` is specified, ru scans the unpublished history, pushes the exact validated revision through the captured destination, and verifies the receiver's ref
+
+An idle or disappearing session does not prove that work succeeded. Each result records the transport status, actual before and after revisions, commit SHAs, remaining paths, publication status, process exit code, and an `evidence_dir` containing the prompt and tool diagnostics. A publication failure returns nonzero and preserves completed local commits.
+
+Before starting the agent, ru retains the original index and raw dirty files. AI sync asks the agent to commit existing work without editing it, so ru checks that the final Git tree matches the original working snapshot, including additions, deletions, renames and file modes. A single commit of the working version is valid for partially staged files; the original staged version remains recovery evidence. Discarded, rewritten, subsequently reverted or additional unrequested changes fail validation, retain useful local commits and snapshots, and block host publication. Dependency updates retain the same recovery snapshots but use an editing policy, which does not claim original-content preservation.
+
+`--timeout` covers the entire operation, including readiness, prompt delivery, completion, Git inspection, and requested publication. Cleanup after interruption has a separate two-second budget and termination grace. An unfinished inspection or uncertain publication is reported explicitly.
+
+`--no-push` makes no host publication or receiver-inspection calls. The prompt directs the agent to work locally, and NTM panes receive an empty `GIT_ALLOW_PROTOCOL` restriction. This is a transport restriction, not a sandbox: provider tools, scripts, and project hooks can still attempt publication. Preventing every provider-side push attempt remains an open qualification requirement.
 
 ---
 
 ## 📦 Dependency Updates
 
-The `dep-update` subcommand uses AI agents to automatically update dependencies across your repositories. It analyzes changelogs for breaking changes, creates migration plans, updates dependencies one at a time, runs tests, and commits successful updates.
+The `dep-update` subcommand asks AI agents to update dependencies one at a time.
+RU independently checks the actual manifest, locked resolution, installed target
+and required tests before retaining each update in the original repository.
 
 ### Prerequisites
 
@@ -2510,44 +2655,143 @@ The `dep-update` subcommand uses AI agents to automatically update dependencies 
 
 ### Supported Package Managers
 
-`ru dep-update` automatically detects and supports these package managers:
+`ru dep-update` detects these manifests. Automatic discovery currently has
+adapters for npm, cargo (requires `cargo-outdated`), Go modules, and Composer:
 
-| Manager | Detection Files | Update Command |
-|---------|-----------------|----------------|
-| npm/yarn/pnpm | `package.json`, `package-lock.json`, `yarn.lock`, `pnpm-lock.yaml` | `npm update` / `yarn upgrade` |
-| pip | `pyproject.toml`, `requirements.txt`, `setup.py`, `Pipfile` | `pip install --upgrade` |
-| cargo | `Cargo.toml` | `cargo update` |
-| go | `go.mod` | `go get -u` |
-| composer | `composer.json` | `composer update` |
-| bundler | `Gemfile` | `bundle update` |
-| maven | `pom.xml` | `mvn versions:use-latest-releases` |
-| gradle | `build.gradle`, `build.gradle.kts` | `./gradlew dependencies --write-locks` |
+| Manager | Detection Files | Discovery |
+|---------|-----------------|-----------|
+| npm | `package.json`, `package-lock.json` | `npm outdated --json` |
+| cargo | `Cargo.toml` | `cargo outdated --workspace --root-deps-only --format json` |
+| go | `go.mod` | `go list -m -u -json all` |
+| composer | `composer.json` | `composer outdated --format=json` |
+| yarn/pnpm | `yarn.lock`, `pnpm-lock.yaml` | Explicit unsupported-scan error |
+| pip/pipenv | `pyproject.toml`, `requirements.txt`, `setup.py`, `Pipfile` | Explicit unsupported-scan error; project environment discovery is pending |
+| bundler | `Gemfile` | Explicit unsupported-scan error |
+| maven/gradle | `pom.xml`, `build.gradle`, `build.gradle.kts` | Explicit unsupported-scan error |
+
+Missing tools, malformed output, failed commands, and unsupported scans count
+as failed repositories and give a nonzero exit status, including in `--dry-run`.
+A failure in any detected manager prevents an update session for that repository;
+partial results do not establish that all dependencies are current. The supported
+adapters still require live project and test validation before a release.
+
+Cargo discovery includes direct dependencies across workspace members. Each
+emitted update retains its `crate_name`, `compat`, `kind`, and `platform` in JSON;
+the same dependency in two members counts as two update records. Transitive
+dependencies are outside this manifest-update preview. Cargo's `---` and
+`Removed` latest-version status markers require manual review and fail the scan
+rather than entering an update session as versions. This adapter preserves the
+records cargo-outdated emits; it cannot recover distinctions that tool omits or
+independently establish that its successful output lists every expected member.
+
+Automatic Rust test detection selects `cargo test --workspace`, so a root
+package or a restricted `workspace.default-members` list does not silently omit
+other members from the update's host test command. An explicit `--test-cmd`
+still overrides automatic detection. This selects workspace members; it does
+not enable every Cargo feature or override a manifest's disabled test targets.
+
+For dependency updates, automatic test selection follows the managers that
+still have planned updates after name/major filtering. A mixed npm/Cargo
+update runs `npm test && cargo test --workspace`; a Cargo-only update selects
+the Cargo suite even when `package.json` also exists. Go and Composer suites
+are included when their dependencies are updated, with each manager tested
+once in the combined command after every accepted dependency candidate.
+The locked environments for all selected managers are installed in each fresh
+attempt repository. If an updated manager has no detected test command, the update stops
+before session setup; provide `--test-cmd` for a project-specific or combined
+suite. An explicit command replaces the automatic selection. Other quality
+gate callers retain the existing general detection precedence.
+
+Detection currently chooses npm when `package.json` exists, even beside a Yarn
+or pnpm lockfile. The npm scanner refuses those mixed inputs, so npm's view
+cannot classify a Yarn or pnpm project as current. Their own adapters remain pending.
+Python discovery cannot use a global `pip list` as proof about a project's manifest.
+
+An actual update requires a successfully detected, nonempty test command or
+an explicit `--test-cmd`. Failed detection and blank commands fail the repository
+before AI session setup. `--dry-run` remains a discovery
+preview and does not require or claim test execution.
+
+### Verified Update Scope
+
+Discovery support and automatic update verification are separate contracts:
+
+| Manager | Automatically verifiable update scope |
+|---------|---------------------------------------|
+| npm | One root project with tracked `package.json` and v2/v3 `package-lock.json`; no workspaces, shrinkwrap, alternate lockfiles, aliases or linked direct dependencies. Native lock validation and physical installed `package.json` must agree on the requested name/version. |
+| Cargo | A direct member/kind/platform dependency resolved by `cargo metadata --locked --offline`. Only lockfile updates within existing manifest requirements are accepted; tracked Cargo manifests stay unchanged. The required resolution must already be available to the offline reader. |
+| Go | A root module with tracked `go.mod` and `go.sum`, an unambiguous native read-only module graph, and target archive/module checksums. Workspaces and replacement-based resolutions require manual handling. |
+| Composer | One direct locked package with native manifest/lock validation and the standard `vendor` layout. Installed package metadata must agree with the requested package and locked version. |
+
+Unrelated direct dependencies and manifest settings must remain unchanged.
+The target requirement may remain unchanged when its range already permits the
+new locked version. A lockfile change and a changed resolved version are
+required. Necessary transitive lock changes are recorded but do not inflate the
+count of requested updates. Changes to source files, test commands, file types
+or unsupported manifest layouts are refused. A Cargo update that must advance
+another direct member/kind/platform edge is also refused.
+
+RU runs `npm ci` with lifecycle scripts disabled, `composer install` with scripts
+and plugins disabled, `cargo fetch --locked`, or `go mod download` before tests.
+Projects requiring those disabled installation hooks need a separately reviewed
+workflow. Tests run in a fresh clone, so ignored local files and pre-existing
+installed packages are not copied from the original project. Project build
+outputs need appropriate ignore rules; unexpected tracked or untracked changes
+invalidate the candidate. An npm tarball whose embedded package version differs
+from its lockfile is refused even if `npm ci` and `npm ls` accept it.
+
+Each repository result includes `deps_outdated_before` for the filtered discovery
+count and `deps_updated` for updates actually verified, tested and promoted into
+the original branch. The `dependencies` array retains manager, name, requested
+version, authoritative before/actual versions, exact tested commit,
+installation/test receipts, publication status and evidence directory.
+
+| Dependency status | Meaning |
+|-------------------|---------|
+| `updated` | Native dependency evidence and host tests passed; the exact single commit entered the original branch. Publication has a separate result. |
+| `skipped` | The authoritative baseline already contains the requested version. No new update or test success is counted. |
+| `failed` | The request did not produce a completed valid update, including an agent no-op. |
+| `reverted` | A changed attempt failed validation or tests and remains isolated; the original branch retains its preceding verified state. |
+| `unverified` | Evidence, supported scope, ownership, installed version, deadline or promotion could not be established. |
+
+Failed attempts and raw stdout/stderr remain available for inspection. Rollback
+means keeping that attempt out of the original repository; RU never resets or
+cleans the original branch. Earlier verified updates remain there, and valid
+updates may be published even when other dependencies fail. Such a run reports
+`partial` and exits nonzero. A timeout blocks remaining updates and publication;
+already promoted local updates remain available. An uncertain or failed push
+also returns nonzero and retains verified local commits.
+
+`--no-push` performs no receiver inspection or host publication. Attempt clones
+have an unusable publication remote and the existing NTM protocol restriction.
+These controls do not constitute an operating-system sandbox for arbitrary
+provider tools or project scripts. Repository identity, branch, clean state and
+publication destination are checked before promotion and publication; concurrent
+changes cause refusal rather than a forced reset. A per-repository ownership
+lock prevents overlapping RU dependency transactions. Inherited Git repository
+and namespace overrides are refused before ownership inspection or cloning.
 
 ### Update Workflow
 
-The AI agent follows this workflow for each repository:
+1. Discover and filter updates, then resolve all required manager test suites.
+2. Capture the original branch, revision and publication destination. Prepare an independent clone for one requested dependency.
+3. Read native before/after dependency snapshots around the owned AI session. Refuse no-ops, wrong versions, inconsistent locks and unrelated changes.
+4. Replace the agent's private intermediate history with one host-created commit containing only the verified final tree. Intermediate failed commits cannot become ancestors of the published update.
+5. Install the locked environments, verify the installed target, execute the exact required tests, then reinspect the installed target and Git state. Test evidence binds to the exact commit being accepted.
+6. Fast-forward the original branch only while its ownership and clean baseline still match. Retain failed attempts separately and proceed with other requests within the remaining deadline.
+7. Publish only accepted commits through the original captured destination, unless `--no-push` was specified. Report every request separately, including partial failure.
 
-```
-┌─────────────────────────────────────────────────────────────────────┐
-│  1. ANALYZE                                                          │
-│     ├─ Detect package manager(s)                                     │
-│     ├─ List outdated dependencies                                    │
-│     ├─ Fetch changelogs for breaking changes                         │
-│     └─ Create risk-assessed migration plan                           │
-├─────────────────────────────────────────────────────────────────────┤
-│  2. UPDATE (for each dependency)                                     │
-│     ├─ Update single dependency                                      │
-│     ├─ Run test suite                                                │
-│     ├─ If tests fail: attempt automated fix (up to N iterations)     │
-│     ├─ If fix succeeds: commit with descriptive message              │
-│     └─ If fix fails: roll back and report                           │
-├─────────────────────────────────────────────────────────────────────┤
-│  3. REPORT                                                           │
-│     ├─ Summary of successful updates                                 │
-│     ├─ List of dependencies that couldn't be updated                 │
-│     └─ Recommendations for manual intervention                       │
-└─────────────────────────────────────────────────────────────────────┘
-```
+The original `--timeout` budget is shared by isolation, all dependency sessions,
+native inspection, installation, host tests, promotion and requested publication;
+it is not restarted for each dependency. `--max-fix-attempts` remains the requested
+repair budget inside an agent session; the host independently accepts or rejects
+the final candidate regardless of what that agent reports.
+
+Deterministic fixtures exercise actual local Git state and controlled provider
+responses. Native manager fixtures cover only the specific layouts and tools
+they execute. These checks do not establish public-registry or live-provider
+execution, all supported project layouts or release qualification. Issue #19
+remains open for that broader qualification and the unsupported scopes above.
 
 ### Basic Usage
 
@@ -2667,10 +2911,10 @@ esac
 
 ### Component Overview
 
-ru is organized into logical layers, with each layer building on the ones below. The full implementation is approximately 17,700 lines of pure Bash, with no external dependencies beyond git, curl, and optionally `gh` CLI and `gum` for enhanced UX.
+ru is organized into logical layers, with each layer building on the ones below. The full implementation is approximately 28,500 lines of pure Bash, with no external dependencies beyond git, curl, and optionally `gh` CLI and `gum` for enhanced UX.
 
 ```
-ru (bash, ~17,700 LOC)
+ru (bash, ~28,500 LOC)
 │
 ├── Core Foundation Layer
 │   ├── Utilities & Guards
@@ -3427,10 +3671,31 @@ for f in scripts/test_e2e_*.sh; do "$f"; done
 **E2E tests** run full CLI flows in isolated XDG roots and capture detailed logs.
 
 **Required tools:**
-- `bash` 4.0+, `git`
+- `bash` 4.4+, `git`
 - `jq` for JSON-oriented tests (skips when missing)
 - `gh` for tests that exercise GitHub auth behavior (skips when missing or unauthenticated)
 - `ntm`/`tmux` only for agent-sweep tests (mocked by default in E2E)
+
+The structured-output conformance tests require Python 3 with `jsonschema==4.19.2`
+and `rfc3339-validator==0.1.4`, plus the actual toon_rust encoder (`toon`, or `tru`
+before v0.2). ru calls that CLI itself for `--format toon`; a Bash helper at
+`TOON_SH_PATH` (default: `~/.local/lib/toon.sh`) that defines `toon_encode` and
+`toon_available` takes precedence. Missing prerequisites
+fail this conformance check. They are test dependencies; ordinary ru commands do
+not require Python or jsonschema. CI installs them explicitly, verifies the pinned
+TOON release archive, and uses a test adapter that calls the real encoder.
+
+Install the Python validators in an isolated environment before running the suite:
+
+```bash
+python3 -m venv /tmp/ru-test-venv
+/tmp/ru-test-venv/bin/python -m pip install 'jsonschema==4.19.2' 'rfc3339-validator==0.1.4'
+PATH="/tmp/ru-test-venv/bin:$PATH" bash scripts/run_all_tests.sh
+```
+
+Once these tools are installed, schema and TOON checks run offline against actual
+CLI output and local Git repositories. Controlled provider and GitHub endpoints
+exercise failure behavior; they do not qualify live services.
 
 ### Logging and Artifacts
 
@@ -3589,7 +3854,7 @@ The test suite follows these principles:
 3. **Deterministic results** — Same input always produces same output
 4. **Fast execution** — Unit tests complete in milliseconds
 5. **Clear failures** — Assertion messages explain what went wrong
-6. **Bash 4.0 compatible** — Uses `${arr[@]+"${arr[@]}"}` pattern for empty arrays
+6. **Bash 4.4+** — Matches ru's own minimum; tests still use `${arr[@]+"${arr[@]}"}` for empty arrays
 
 ---
 
@@ -3776,7 +4041,7 @@ All checks passed!
 
 | Dependency | Version | Purpose |
 |------------|---------|---------|
-| Bash | 4.0+ | Script runtime |
+| Bash | 4.4+ | Script runtime (namerefs need 4.3; earlier Bash treats an empty `"${array[@]}"` as unbound under `set -u`) |
 | git | 2.0+ | Repository operations |
 | gh | 2.0+ | GitHub CLI for cloning |
 | curl | any | Installation and updates |
@@ -3806,12 +4071,12 @@ All checks passed!
 - **No credential storage:** Uses gh CLI's secure credential storage
 - **Prompted installation:** Never auto-installs without user confirmation
 
-### Privacy
+### Privacy & External Services
 
-- **Local execution:** All processing happens on your machine
-- **No telemetry:** No data sent anywhere except to GitHub (via gh)
-- **No logging to remote:** All logs are local only
-- **Config is local:** No cloud sync of configuration
+- **No telemetry:** `ru` itself collects no analytics or telemetry, and keeps all config, state, and logs local on your machine.
+- **Core Git/GitHub commands (`sync`, `status`, `list`, `prune`, `import`, `fork-*`, `commit-sweep`):** Execute locally and communicate only with your configured Git remotes and GitHub (via `git` / `gh`).
+- **AI-assisted workflows (`review`, `agent-sweep`, `ai-sync`, `dep-update`):** Invoke external AI agent CLIs you select (`claude`, `codex`, `gemini`, or `antigravity`, optionally via `ntm`). When you run those commands (outside `--dry-run`), repository prompts, diffs, issue/PR context, and dependency plans are sent to the configured AI provider under that CLI's credentials and privacy terms.
+- **Dependency discovery & changelogs (`dep-update`):** Package managers (`npm`, `cargo-outdated`, `go`, `composer`) and changelog lookups query their configured package registries and GitHub Releases.
 
 ### Audit
 

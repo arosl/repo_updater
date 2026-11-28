@@ -13,6 +13,8 @@
 #   - ru remove removes repos from public.txt
 #   - ru remove matches by owner/repo (not substring)
 #   - ru remove handles not-found gracefully
+#   - ru import --stars/--org/--user/--limit (controlled gh stub): visibility
+#     routing, limits, --private, dry run, fail-closed listing, validation
 #
 # shellcheck disable=SC2034  # Variables used by sourced functions
 # shellcheck disable=SC1091  # Sourced files checked separately
@@ -86,6 +88,60 @@ test_add_invalid_format() {
     output=$("$E2E_RU_SCRIPT" add "invalid-format" 2>&1)
 
     assert_contains "$output" "Invalid" "Invalid format is rejected"
+
+    e2e_cleanup
+}
+
+test_add_and_remove_invalid_specs_fail() {
+    e2e_setup
+    "$E2E_RU_SCRIPT" init >/dev/null 2>&1
+    local repos_file="$XDG_CONFIG_HOME/ru/repos.d/public.txt" exit_code
+
+    exit_code=0
+    "$E2E_RU_SCRIPT" add "invalid-format" >/dev/null 2>&1 || exit_code=$?
+    assert_equals "4" "$exit_code" "add with only an invalid spec is a bad argument"
+    exit_code=0
+    "$E2E_RU_SCRIPT" add owner/good "invalid-format" >/dev/null 2>&1 || exit_code=$?
+    assert_equals "1" "$exit_code" "add with a valid and an invalid spec is a partial failure"
+    assert_file_contains "$repos_file" "owner/good" "the valid repo is still added"
+    exit_code=0
+    "$E2E_RU_SCRIPT" remove "invalid-format" >/dev/null 2>&1 || exit_code=$?
+    assert_equals "4" "$exit_code" "remove with only an invalid spec is a bad argument"
+    exit_code=0
+    "$E2E_RU_SCRIPT" remove owner/good "invalid-format" >/dev/null 2>&1 || exit_code=$?
+    assert_equals "1" "$exit_code" "remove with a valid and an invalid spec is a partial failure"
+
+    e2e_cleanup
+}
+
+test_config_commands_print_one_json_result() {
+    e2e_setup
+    local out exit_code
+    exit_code=0
+    out=$("$E2E_RU_SCRIPT" --json init 2>/dev/null) || exit_code=$?
+    assert_equals "0 init true 0" "$exit_code $(printf '%s\n' "$out" | jq -r '"\(.command) \(.data.created) \(._meta.exit_code)"' 2>/dev/null)" "init reports the created configuration"
+    out=$("$E2E_RU_SCRIPT" --json init 2>/dev/null)
+    assert_equals "false" "$(printf '%s\n' "$out" | jq -r '.data.created' 2>/dev/null)" "a second init reports the existing configuration"
+
+    exit_code=0
+    out=$("$E2E_RU_SCRIPT" --json add owner/one "invalid-format" 2>/dev/null) || exit_code=$?
+    assert_equals "1" "$(printf '%s\n' "$out" | jq -s 'length' 2>/dev/null)" "add prints exactly one JSON document"
+    assert_equals "1 owner/one invalid_format 1" \
+        "$exit_code $(printf '%s\n' "$out" | jq -r '"\(.data.added[0].repo) \(.data.invalid[0].reason) \(._meta.exit_code)"' 2>/dev/null)" \
+        "add reports the added and the invalid spec with the exit code"
+    out=$("$E2E_RU_SCRIPT" --json add owner/one 2>/dev/null)
+    assert_equals "owner/one public 0" "$(printf '%s\n' "$out" | jq -r '"\(.data.already_configured[0].repo) \(.data.already_configured[0].list) \(._meta.exit_code)"' 2>/dev/null)" \
+        "a repeated add reports the repo as already configured"
+
+    exit_code=0
+    out=$("$E2E_RU_SCRIPT" --json remove owner/one owner/missing 2>/dev/null) || exit_code=$?
+    assert_equals "0 owner/one owner/missing 0" \
+        "$exit_code $(printf '%s\n' "$out" | jq -r '"\(.data.removed[0].repo) \(.data.not_found[0]) \(._meta.exit_code)"' 2>/dev/null)" \
+        "remove reports the removed and the missing repo"
+    exit_code=0
+    out=$("$E2E_RU_SCRIPT" --json add 2>/dev/null) || exit_code=$?
+    assert_equals "4 missing_repository 4" "$exit_code $(printf '%s\n' "$out" | jq -r '"\(.data.error.reason) \(._meta.exit_code)"' 2>/dev/null)" \
+        "an add without a repo prints its refusal as JSON"
 
     e2e_cleanup
 }
@@ -346,6 +402,212 @@ test_remove_from_private() {
 }
 
 #==============================================================================
+# Tests: ru import from GitHub (--stars, --org, --user, --limit)
+# A controlled gh stub stands in for GitHub: it proves the CLI wiring,
+# selection, limits, visibility routing and failure handling, not live API
+# behavior. Any call the stub does not expect exits 99.
+#==============================================================================
+
+create_import_gh_stub() {
+    e2e_create_mock_gh_custom '
+case "$*" in
+    "auth status"*) exit 0 ;;
+    "api --paginate user/starred?per_page=100 "*)
+        printf "%s\t%s\n" starowner/public-one false starowner/secret-two true starowner/public-three false
+        exit 0 ;;
+    "repo list acme "*)
+        printf "%s\t%s\n" acme/alpha false acme/beta false acme/gamma true
+        exit 0 ;;
+    "repo list missing "*)
+        echo "GraphQL: Could not resolve to a User with the login of missing" >&2
+        exit 1 ;;
+esac
+echo "unexpected gh call: $*" >&2
+exit 99'
+}
+
+test_import_stars_routes_by_visibility() {
+    e2e_setup
+    "$E2E_RU_SCRIPT" init >/dev/null 2>&1
+    create_import_gh_stub
+    local public_file="$XDG_CONFIG_HOME/ru/repos.d/public.txt"
+    local private_file="$XDG_CONFIG_HOME/ru/repos.d/private.txt"
+
+    local output exit_code=0
+    output=$("$E2E_RU_SCRIPT" import --stars 2>&1) || exit_code=$?
+
+    assert_equals "0" "$exit_code" "ru import --stars exits 0"
+    assert_file_contains "$public_file" "starowner/public-one" "public starred repo goes to public.txt"
+    assert_file_contains "$public_file" "starowner/public-three" "second public starred repo goes to public.txt"
+    assert_file_contains "$private_file" "starowner/secret-two" "private starred repo goes to private.txt"
+    assert_false "grep -q 'secret-two' '$public_file'" "private starred repo is not in public.txt"
+    assert_false "grep -q '^.* gh api repos/' '$E2E_LOG_DIR/gh_calls.log'" "visibility comes from the listing, not per-repo lookups"
+    assert_not_contains "$output" "unexpected gh call" "only expected gh calls are made"
+
+    e2e_cleanup
+}
+
+test_import_org_limit_and_private() {
+    e2e_setup
+    "$E2E_RU_SCRIPT" init >/dev/null 2>&1
+    create_import_gh_stub
+    local public_file="$XDG_CONFIG_HOME/ru/repos.d/public.txt"
+    local private_file="$XDG_CONFIG_HOME/ru/repos.d/private.txt"
+
+    local exit_code=0
+    "$E2E_RU_SCRIPT" import --org=acme --limit=2 >/dev/null 2>&1 || exit_code=$?
+    assert_equals "0" "$exit_code" "ru import --org=acme --limit=2 exits 0"
+    assert_file_contains "$public_file" "acme/alpha" "first org repo imported"
+    assert_file_contains "$public_file" "acme/beta" "second org repo imported"
+    assert_false "grep -q 'acme/gamma' '$public_file' '$private_file'" "--limit=2 stops after two repos"
+
+    exit_code=0
+    "$E2E_RU_SCRIPT" import --org=acme --private >/dev/null 2>&1 || exit_code=$?
+    assert_equals "0" "$exit_code" "ru import --org=acme --private exits 0"
+    assert_file_contains "$private_file" "acme/gamma" "--private forces the remaining repo into private.txt"
+
+    e2e_cleanup
+}
+
+test_import_dry_run_writes_nothing() {
+    e2e_setup
+    "$E2E_RU_SCRIPT" init >/dev/null 2>&1
+    create_import_gh_stub
+    local repos_dir="$XDG_CONFIG_HOME/ru/repos.d"
+    local before after
+    before=$(cat "$repos_dir"/*.txt 2>/dev/null)
+
+    local output exit_code=0
+    output=$("$E2E_RU_SCRIPT" import --stars --dry-run 2>&1) || exit_code=$?
+    after=$(cat "$repos_dir"/*.txt 2>/dev/null)
+
+    assert_equals "0" "$exit_code" "ru import --stars --dry-run exits 0"
+    assert_contains "$output" "Import Preview" "dry run shows a preview"
+    assert_equals "$before" "$after" "dry run leaves the repo lists unchanged"
+
+    e2e_cleanup
+}
+
+test_import_failed_listing_imports_nothing() {
+    e2e_setup
+    "$E2E_RU_SCRIPT" init >/dev/null 2>&1
+    create_import_gh_stub
+    local repos_dir="$XDG_CONFIG_HOME/ru/repos.d"
+    local before after
+    before=$(cat "$repos_dir"/*.txt 2>/dev/null)
+
+    # acme lists fine, but missing fails: nothing may be imported
+    local output exit_code=0
+    output=$("$E2E_RU_SCRIPT" import --org=acme --user=missing 2>&1) || exit_code=$?
+    after=$(cat "$repos_dir"/*.txt 2>/dev/null)
+
+    assert_equals "3" "$exit_code" "a failed GitHub listing exits 3"
+    assert_contains "$output" "Could not list GitHub user missing" "the failing source is named"
+    assert_contains "$output" "Could not resolve" "gh's error is shown"
+    assert_equals "$before" "$after" "nothing is imported when any listing fails"
+
+    e2e_cleanup
+}
+
+test_import_github_argument_validation() {
+    e2e_setup
+    "$E2E_RU_SCRIPT" init >/dev/null 2>&1
+    create_import_gh_stub
+
+    local args exit_code
+    for args in "--stars --limit=0" "--stars --limit=two" "--org=bad.name" "--limit=3"; do
+        exit_code=0
+        # shellcheck disable=SC2086  # each case is a list of separate flags
+        "$E2E_RU_SCRIPT" import $args >/dev/null 2>&1 || exit_code=$?
+        assert_equals "4" "$exit_code" "ru import $args exits 4"
+    done
+
+    local out
+    out=$("$E2E_RU_SCRIPT" --json import --stars --limit=0 2>/dev/null)
+    assert_equals "invalid_limit 4" "$(printf '%s\n' "$out" | jq -r '"\(.data.error.reason) \(._meta.exit_code)"' 2>/dev/null)" \
+        "a refused import prints its reason as JSON"
+    exit_code=0
+    out=$("$E2E_RU_SCRIPT" --json import --stars --dry-run 2>/dev/null) || exit_code=$?
+    assert_equals "1" "$(printf '%s\n' "$out" | jq -s 'length' 2>/dev/null)" "an import prints exactly one JSON document"
+    assert_equals "$exit_code true import" "$(printf '%s\n' "$out" | jq -r '"\(._meta.exit_code) \(.data.dry_run) \(.command)"' 2>/dev/null)" \
+        "the import result carries the dry run and the exit code"
+
+    e2e_cleanup
+}
+
+test_add_and_remove_visibility_flags() {
+    e2e_setup
+    "$E2E_RU_SCRIPT" init >/dev/null 2>&1
+
+    local exit_code=0 out
+    "$E2E_RU_SCRIPT" add --public octocat/pub-one >/dev/null 2>&1 || exit_code=$?
+    assert_equals "0" "$exit_code" "ru add --public exits 0"
+    assert_file_contains "$RU_CONFIG_DIR/repos.d/public.txt" "octocat/pub-one" "ru add --public writes to public.txt"
+
+    exit_code=0
+    out=$("$E2E_RU_SCRIPT" --json add --public --private octocat/both 2>/dev/null) || exit_code=$?
+    assert_equals "4" "$exit_code" "ru add --public --private exits 4"
+    assert_equals "conflicting_visibility_flags 4" "$(printf '%s\n' "$out" | jq -r '"\(.data.error.reason) \(._meta.exit_code)"' 2>/dev/null)"         "ru add --public --private reports conflicting_visibility_flags in JSON"
+
+    # Negative: --private must not remove a repo that lives only in public.txt
+    exit_code=0
+    "$E2E_RU_SCRIPT" remove --private octocat/pub-one >/dev/null 2>&1 || exit_code=$?
+    assert_equals "1" "$exit_code" "ru remove --private refuses to touch public-only repo"
+    assert_file_contains "$RU_CONFIG_DIR/repos.d/public.txt" "octocat/pub-one" "public.txt entry remains intact after remove --private"
+
+    # Put the same repo in both public.txt and private.txt to prove targeted removal
+    "$E2E_RU_SCRIPT" add --public octocat/dual >/dev/null 2>&1
+    printf '%s\n' "octocat/dual" >> "$RU_CONFIG_DIR/repos.d/private.txt"
+    assert_file_contains "$RU_CONFIG_DIR/repos.d/public.txt" "octocat/dual" "octocat/dual in public.txt"
+    assert_file_contains "$RU_CONFIG_DIR/repos.d/private.txt" "octocat/dual" "octocat/dual in private.txt"
+
+    exit_code=0
+    "$E2E_RU_SCRIPT" remove --private octocat/dual >/dev/null 2>&1 || exit_code=$?
+    assert_equals "0" "$exit_code" "ru remove --private exits 0"
+    assert_file_contains "$RU_CONFIG_DIR/repos.d/public.txt" "octocat/dual" "ru remove --private keeps public.txt entry"
+    assert_false "grep -q 'octocat/dual' '$RU_CONFIG_DIR/repos.d/private.txt'" "ru remove --private deletes private.txt entry"
+
+    exit_code=0
+    "$E2E_RU_SCRIPT" remove --public octocat/dual >/dev/null 2>&1 || exit_code=$?
+    assert_equals "0" "$exit_code" "ru remove --public exits 0"
+    assert_false "grep -q 'octocat/dual' '$RU_CONFIG_DIR/repos.d/public.txt'" "ru remove --public deletes public.txt entry"
+
+    exit_code=0
+    out=$("$E2E_RU_SCRIPT" --json remove --public --private octocat/pub-one 2>/dev/null) || exit_code=$?
+    assert_equals "4" "$exit_code" "ru remove --public --private exits 4"
+    assert_equals "conflicting_visibility_flags 4" "$(printf '%s\n' "$out" | jq -r '"\(.data.error.reason) \(._meta.exit_code)"' 2>/dev/null)"         "ru remove --public --private reports conflicting_visibility_flags in JSON"
+
+    exit_code=0
+    "$E2E_RU_SCRIPT" remove --private >/dev/null 2>&1 || exit_code=$?
+    assert_equals "4" "$exit_code" "ru remove --private without repo exits 4"
+
+    e2e_cleanup
+}
+
+test_import_github_space_separated_flags() {
+    e2e_setup
+    "$E2E_RU_SCRIPT" init >/dev/null 2>&1
+    create_import_gh_stub
+
+    local exit_code=0 out_eq out_space out_lead
+    out_eq=$("$E2E_RU_SCRIPT" --json import --org=acme --limit=1 --dry-run 2>/dev/null) || exit_code=$?
+    assert_equals "0" "$exit_code" "ru import --org=acme --limit=1 --dry-run exits 0"
+
+    exit_code=0
+    out_space=$("$E2E_RU_SCRIPT" --json import --org acme --limit 1 --dry-run 2>/dev/null) || exit_code=$?
+    assert_equals "0" "$exit_code" "ru import --org acme --limit 1 --dry-run exits 0"
+
+    exit_code=0
+    out_lead=$("$E2E_RU_SCRIPT" --json --org acme --limit 1 --dry-run import 2>/dev/null) || exit_code=$?
+    assert_equals "0" "$exit_code" "ru --org acme --limit 1 --dry-run import exits 0"
+
+    assert_equals "$(printf '%s\n' "$out_eq" | jq -c '.data')" "$(printf '%s\n' "$out_space" | jq -c '.data')"         "space-separated import flags match equals form"
+    assert_equals "$(printf '%s\n' "$out_eq" | jq -c '.data')" "$(printf '%s\n' "$out_lead" | jq -c '.data')"         "leading import flags match trailing form"
+
+    e2e_cleanup
+}
+
+#==============================================================================
 # Run Tests
 #==============================================================================
 
@@ -353,6 +615,8 @@ run_test test_add_single_repo
 run_test test_add_multiple_repos
 run_test test_add_duplicate_repo
 run_test test_add_invalid_format
+run_test test_add_and_remove_invalid_specs_fail
+run_test test_config_commands_print_one_json_result
 run_test test_add_https_url
 run_test test_add_no_args
 run_test test_list_shows_repos
@@ -367,5 +631,50 @@ run_test test_add_private_repo
 run_test test_list_public_filter
 run_test test_list_private_filter
 run_test test_remove_from_private
+run_test test_import_stars_routes_by_visibility
+run_test test_import_org_limit_and_private
+run_test test_import_dry_run_writes_nothing
+run_test test_import_failed_listing_imports_nothing
+run_test test_import_github_argument_validation
+run_test test_add_and_remove_visibility_flags
+test_add_remove_reject_unknown_options_and_empty_group() {
+    e2e_setup
+    "$E2E_RU_SCRIPT" init >/dev/null 2>&1
+
+    local rc=0 out="" summary=""
+    local jq_reason_exit='"\(.data.error.reason) \(._meta.exit_code)"'
+    out=$("$E2E_RU_SCRIPT" --json add --check 2>/dev/null) || rc=$?
+    assert_equals "4" "$rc" "ru add --check exits 4"
+    summary=$(printf "%s\n" "$out" | jq -r "$jq_reason_exit" 2>/dev/null)
+    assert_equals "unknown_option 4" "$summary" "ru --json add --check emits unknown_option refusal"
+
+    rc=0
+    out=$("$E2E_RU_SCRIPT" --json remove --check 2>/dev/null) || rc=$?
+    assert_equals "4" "$rc" "ru remove --check exits 4"
+    summary=$(printf "%s\n" "$out" | jq -r "$jq_reason_exit" 2>/dev/null)
+    assert_equals "unknown_option 4" "$summary" "ru --json remove --check emits unknown_option refusal"
+
+    rc=0
+    out=$("$E2E_RU_SCRIPT" --json add --group "" owner/repo 2>/dev/null) || rc=$?
+    assert_equals "4" "$rc" "ru add --group empty exits 4"
+    local empty_group_meta=""
+    empty_group_meta=$(printf "%s\n" "$out" | jq -r "._meta.exit_code" 2>/dev/null)
+    assert_equals "4" "$empty_group_meta" "ru --json add --group empty preserves exit_code 4"
+
+    # Positive control: valid --group writes 'owner/repo in custom' to public.txt and remove cleans it safely
+    rc=0
+    "$E2E_RU_SCRIPT" --json add --group custom owner/sample-repo >/dev/null 2>&1 || rc=$?
+    assert_equals "0" "$rc" "ru add --group custom exits 0"
+    assert_file_contains "$RU_CONFIG_DIR/repos.d/public.txt" "owner/sample-repo in custom" "grouped repo entry written to public.txt"
+
+    rc=0
+    "$E2E_RU_SCRIPT" --json remove owner/sample-repo >/dev/null 2>&1 || rc=$?
+    assert_equals "0" "$rc" "ru remove cleans repo safely"
+
+    e2e_cleanup
+}
+
+run_test test_import_github_space_separated_flags
+run_test test_add_remove_reject_unknown_options_and_empty_group
 
 print_results

@@ -35,28 +35,8 @@ log_debug() { :; }
 log_success() { :; }
 log_warn() { :; }
 
-# Extract functions using awk with brace counting
-extract_function() {
-    local func_name="$1"
-    local file="$2"
-    awk -v fn="$func_name" '
-        $0 ~ "^"fn"\\(\\)" {
-            printing=1
-            depth=0
-        }
-        printing {
-            print
-            for(i=1; i<=length($0); i++) {
-                c = substr($0, i, 1)
-                if(c == "{") depth++
-                if(c == "}") depth--
-            }
-            if(depth == 0 && /}/) exit
-        }
-    ' "$file"
-}
-
-source <(extract_function "detect_test_command" "$PROJECT_DIR/ru")
+# Load every definition, in runtime order, rather than stopping at the first.
+source_ru_function "detect_test_command"
 
 #==============================================================================
 # Test Setup/Teardown
@@ -260,7 +240,7 @@ TOML
     local exit_code=$?
 
     assert_equals 0 "$exit_code" "Should return exit code 0 for Rust project"
-    assert_equals "cargo test" "$result" "Should return 'cargo test' for Cargo.toml"
+    assert_equals "cargo test --workspace" "$result" "Should test all workspace members for Cargo.toml"
 
     cleanup_test_env
 }
@@ -645,7 +625,7 @@ MAKE
     local result
     result=$(detect_test_command "$project_dir")
 
-    assert_equals "cargo test" "$result" "cargo test should take precedence over make test"
+    assert_equals "cargo test --workspace" "$result" "Workspace Cargo tests should take precedence over make test"
 
     cleanup_test_env
 }

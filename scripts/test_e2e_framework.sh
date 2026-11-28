@@ -226,7 +226,7 @@ e2e_get_log_dir() {
 #   e2e_create_mock_gh 0 "$(e2e_graphql_response_with_items)"
 e2e_create_mock_gh() {
     local auth_exit_code="${1:-0}"
-    local graphql_json="${2:-{}}"
+    local graphql_json="${2:-"{}"}"
 
     e2e_log_operation "create_mock_gh" "auth_exit=$auth_exit_code" "setup"
 
@@ -300,28 +300,30 @@ MOCK_EOF
 # Mock ntm/tmux CLIs
 #==============================================================================
 
-# Create mock nhm/tmux scripts in the E2E mock bin
+# Create mock ntm/tmux scripts in the E2E mock bin
 # Usage: e2e_create_mock_ntm [scenario]
-# Scenario defaults to "ok" (see scripts/test_bin/nhm for options). Fork
-# (arosl): ru's ntm driver runs nhm; the nhm mock reads its pane text from
-# the tmux mock beside it.
+# Scenario defaults to "ok" (see scripts/test_bin/ntm for options). Fork
+# (arosl): ru's ntm driver runs nhm; the nhm mock answers ntm's call forms
+# through the ntm mock beside it, and reads its pane text from the tmux mock.
 e2e_create_mock_ntm() {
     local scenario="${1:-ok}"
 
     e2e_log_operation "create_mock_ntm" "scenario=$scenario" "setup"
 
     local source_dir="$E2E_PROJECT_DIR/scripts/test_bin"
+    local ntm_src="$source_dir/ntm"
     local nhm_src="$source_dir/nhm"
     local tmux_src="$source_dir/tmux"
 
-    if [[ ! -f "$nhm_src" || ! -f "$tmux_src" ]]; then
+    if [[ ! -f "$ntm_src" || ! -f "$nhm_src" || ! -f "$tmux_src" ]]; then
         e2e_log_result "create_mock_ntm" "fail" 0 "missing mock scripts"
         return 1
     fi
 
+    cp "$ntm_src" "$E2E_MOCK_BIN/ntm"
     cp "$nhm_src" "$E2E_MOCK_BIN/nhm"
     cp "$tmux_src" "$E2E_MOCK_BIN/tmux"
-    chmod +x "$E2E_MOCK_BIN/nhm" "$E2E_MOCK_BIN/tmux"
+    chmod +x "$E2E_MOCK_BIN/ntm" "$E2E_MOCK_BIN/nhm" "$E2E_MOCK_BIN/tmux"
 
     export NTM_MOCK_SCENARIO="$scenario"
     export NTM_MOCK_STATE_FILE="$E2E_TEMP_DIR/ntm_mock_state"
@@ -377,17 +379,19 @@ e2e_graphql_repo_with_items() {
   "isFork": false,
   "updatedAt": "2026-01-01T00:00:00Z",
   "issues": {
+    "pageInfo": { "hasNextPage": false, "endCursor": null },
     "nodes": [
       {
         "number": 42,
         "title": "Test issue",
         "createdAt": "2025-12-01T00:00:00Z",
         "updatedAt": "2026-01-02T00:00:00Z",
-        "labels": { "nodes": [ { "name": "bug" } ] }
+        "labels": { "totalCount": 1, "nodes": [ { "name": "bug" } ] }
       }
     ]
   },
   "pullRequests": {
+    "pageInfo": { "hasNextPage": false, "endCursor": null },
     "nodes": [
       {
         "number": 7,
@@ -395,7 +399,7 @@ e2e_graphql_repo_with_items() {
         "createdAt": "2025-12-15T00:00:00Z",
         "updatedAt": "2026-01-03T00:00:00Z",
         "isDraft": false,
-        "labels": { "nodes": [ { "name": "enhancement" } ] }
+        "labels": { "totalCount": 1, "nodes": [ { "name": "enhancement" } ] }
       }
     ]
   }
@@ -413,8 +417,8 @@ e2e_graphql_repo_empty() {
   "isArchived": false,
   "isFork": false,
   "updatedAt": "2026-01-01T00:00:00Z",
-  "issues": { "nodes": [] },
-  "pullRequests": { "nodes": [] }
+  "issues": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [] },
+  "pullRequests": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [] }
 }
 REPO_JSON
 }

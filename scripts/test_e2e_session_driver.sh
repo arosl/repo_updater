@@ -46,6 +46,9 @@ driver_start_session() {
     local prompt="$2"
     local session_id
     session_id="ru-e2e-$$-$(date +%s)"
+    local controlled_claude
+    [[ -x "$E2E_MOCK_BIN/claude" ]] || return 1
+    controlled_claude=$(printf '%q' "$E2E_MOCK_BIN/claude")
 
     # Create session directory
     local session_dir="${RU_STATE_DIR}/sessions/${session_id}"
@@ -58,7 +61,7 @@ driver_start_session() {
 
     # Start tmux session with claude
     if ! tmux new-session -d -s "$session_id" -c "$wt_path" \
-        "claude -p '$prompt' --output-format stream-json 2>&1 | tee '$log_file'; echo DONE" 2>/dev/null; then
+        "$controlled_claude -p '$prompt' --output-format stream-json 2>&1 | tee '$log_file'; echo DONE" 2>/dev/null; then
         echo ""
         return 1
     fi
@@ -273,7 +276,7 @@ test_parallel_sessions() {
 
     # Verify sessions are distinct
     local unique_count
-    unique_count=$(printf '%s\n' "${sessions[@]}" | sort -u | wc -l)
+    unique_count=$(printf '%s\n' "${sessions[@]}" | sort -u | wc -l | tr -d ' ')
     assert_equals "${#sessions[@]}" "$unique_count" "All sessions have unique IDs"
 
     # Cleanup all sessions
@@ -357,6 +360,540 @@ MOCK_EOF
 }
 
 #------------------------------------------------------------------------------
+# Full CLI consumer coverage. Agent/package metadata/changelog endpoints are
+# explicitly controlled. Git commits, receiver refs and publication hooks are
+# real; these fixtures do not qualify a live provider or package registry.
+create_ai_cli_fixture() {
+    local command="$1" env_root repo_path
+    env_root=$(create_test_env) || return 1
+    repo_path="$env_root/projects/repo"
+    mkdir -p "$repo_path" "$env_root/controlled-bin" || return 1
+    printf 'owner/repo\n' > "$env_root/config/ru/repos.d/public.txt"
+    git -C "$repo_path" init -q -b main || return 1
+    git -C "$repo_path" config user.name 'CLI fixture' || return 1
+    git -C "$repo_path" config user.email cli@example.invalid || return 1
+    printf 'baseline CLI bytes\n' > "$repo_path/base.txt"
+    if [[ "$command" == dep-update ]]; then
+        printf '%s\n' '{"name":"fixture","dependencies":{"example-package":"1.0.0"}}' > "$repo_path/package.json"
+        printf '%s\n' '{"name":"fixture","lockfileVersion":3,"requires":true,"packages":{"":{"name":"fixture","dependencies":{"example-package":"1.0.0"}},"node_modules/example-package":{"version":"1.0.0"}}}' > "$repo_path/package-lock.json"
+        printf 'node_modules/\n' > "$repo_path/.gitignore"
+    fi
+    git -C "$repo_path" add --all || return 1
+    git -C "$repo_path" commit -qm 'CLI fixture baseline' || return 1
+    git clone -q --bare "$repo_path" "$env_root/receiver.git" || return 1
+    git -C "$repo_path" remote add origin "$env_root/receiver.git" || return 1
+    cat > "$env_root/receiver.git/hooks/pre-receive" <<'HOOK'
+#!/usr/bin/env bash
+set -uo pipefail
+git_dir=$(git rev-parse --absolute-git-dir) || exit 1
+cat >> "$git_dir/received-updates"
+if [[ "${NTM_MOCK_REJECT_PUSH:-false}" == true ]]; then
+    printf 'Controlled CLI receiver refuses publication\n' >&2
+    exit 17
+fi
+HOOK
+    chmod +x "$env_root/receiver.git/hooks/pre-receive" || return 1
+    cp "$SCRIPT_DIR/test_bin/ntm" "$env_root/controlled-bin/ntm" || return 1
+    # Fork (arosl): ru runs nhm, which answers ntm's call forms through the
+    # ntm endpoint beside it.
+    cp "$SCRIPT_DIR/test_bin/nhm" "$env_root/controlled-bin/nhm" || return 1
+    if [[ "$command" == dep-update ]]; then
+        # The dependency agent must act in the actual isolated clone selected
+        # by ru. Keep the ordinary ai-sync transport fixture unchanged.
+        cp "$SCRIPT_DIR/test_bin/ntm" "$env_root/controlled-bin/ntm.endpoint" || return 1
+        cat > "$env_root/controlled-bin/ntm" <<'DEP_NTM'
+#!/usr/bin/env bash
+set -uo pipefail
+if [[ "${1:-}" == spawn ]]; then
+    printf '%s\n' "$NTM_PROJECTS_BASE/$2" > "$NTM_MOCK_STATE_FILE.repo"
+fi
+if [[ -f "$NTM_MOCK_STATE_FILE.repo" ]]; then
+    NTM_MOCK_REPO=$(cat "$NTM_MOCK_STATE_FILE.repo") || exit 2
+    export NTM_MOCK_REPO
+fi
+if [[ "${1:-}" == --robot-wait=* && " $* " == *' --transition '* &&
+      "${NTM_MOCK_SCENARIO:-}" == session_work ]]; then
+    jq --arg name "$NTM_MOCK_PACKAGE_NAME" --arg version "$NTM_MOCK_PACKAGE_VERSION" \
+        '.packages[""].dependencies[$name]=$version | .packages["node_modules/"+$name].version=$version' \
+        "$NTM_MOCK_REPO/package-lock.json" > "$NTM_MOCK_STATE_FILE.lock" || exit 2
+    cp "$NTM_MOCK_STATE_FILE.lock" "$NTM_MOCK_REPO/package-lock.json" || exit 2
+    git -C "$NTM_MOCK_REPO" add -- package-lock.json || exit 2
+fi
+exec "$(dirname "$0")/ntm.endpoint" "$@"
+DEP_NTM
+        cat > "$env_root/dependency-test.sh" <<'DEP_TEST'
+#!/usr/bin/env bash
+set -uo pipefail
+version=$(jq -r '.version' node_modules/example-package/package.json) || exit 8
+[[ "$version" == 1.0.1 ]] || exit 7
+head=$(git rev-parse HEAD) || exit 8
+printf '%s\n' "$head" > "$NTM_MOCK_STATE_FILE.tested"
+printf 'Verified installed example-package %s at %s\n' "$version" "$head"
+DEP_TEST
+    fi
+    printf '#!/usr/bin/env bash\nexit 0\n' > "$env_root/controlled-bin/codex"
+    cat > "$env_root/controlled-bin/tmux" <<'TMUX'
+#!/usr/bin/env bash
+set -uo pipefail
+[[ "${1:-}" == has-session && "${2:-}" == -t ]] || exit 2
+[[ -f "$NTM_MOCK_STATE_FILE" ]] || exit 1
+session=$(head -n 1 "$NTM_MOCK_STATE_FILE")
+[[ "${3#=}" == "$session" ]] || exit 1
+if [[ -f "$NTM_MOCK_STATE_FILE.stopped" ]] && [[ "$(cat "$NTM_MOCK_STATE_FILE.stopped")" == "$session" ]]; then exit 1; fi
+exit 0
+TMUX
+    chmod +x "$env_root/controlled-bin/codex" "$env_root/controlled-bin/tmux" "$env_root/controlled-bin/nhm" || return 1
+    cat > "$env_root/controlled-bin/npm" <<'NPM'
+#!/usr/bin/env bash
+set -uo pipefail
+case "${1:-}" in
+    outdated)
+        [[ "${2:-}" == --json ]] || exit 2
+        printf '%s\n' '{"example-package":{"current":"1.0.0","wanted":"1.0.1","latest":"1.0.1","type":"dependencies"}}'
+        exit 1 ;;
+    ls)
+        jq -c '{name:.name,dependencies:{"example-package":{version:.packages["node_modules/example-package"].version}}}' package-lock.json ;;
+    ci)
+        version=$(jq -r '.packages["node_modules/example-package"].version' package-lock.json) || exit 2
+        mkdir -p node_modules/example-package || exit 2
+        jq -cn --arg version "$version" '{name:"example-package",version:$version}' > node_modules/example-package/package.json || exit 2
+        pwd -P >> "$NTM_MOCK_STATE_FILE.install" ;;
+    *) printf 'Controlled npm endpoint received unsupported arguments\n' >&2; exit 2 ;;
+esac
+NPM
+    cat > "$env_root/controlled-bin/curl" <<'CURL'
+#!/usr/bin/env bash
+printf 'Controlled changelog endpoint unavailable\n' >&2
+exit 22
+CURL
+    chmod +x "$env_root/controlled-bin/npm" "$env_root/controlled-bin/curl" || return 1
+    if [[ "$command" == ai-sync ]]; then
+        printf 'actual CLI requested work\n' > "$repo_path/planned.txt"
+    fi
+    printf '%s\n' "$env_root"
+}
+
+run_ai_cli_fixture() {
+    local env_root="$1" command="$2" scenario="$3" reject="$4"
+    shift 4
+    local work_file=planned.txt package_name="" repo_path="$env_root/projects/repo" test_script
+    local -a command_args=()
+    if [[ "$command" == dep-update ]]; then
+        work_file=package.json
+        package_name=example-package
+        printf -v test_script '%q' "$env_root/dependency-test.sh"
+        command_args=(--manager=npm --major "--test-cmd=bash $test_script")
+        [[ "${AI_CLI_USE_CONFIGURED:-false}" == true ]] || command_args+=("--repo=$repo_path")
+    fi
+    local cli_timeout=30
+    [[ "$scenario" != timeout ]] || cli_timeout=10
+    env PATH="$env_root/controlled-bin:$E2E_ORIGINAL_PATH" CI=true RU_CHECK_UPDATES=false \
+        XDG_CONFIG_HOME="$env_root/config" XDG_STATE_HOME="$env_root/state" XDG_CACHE_HOME="$env_root/cache" \
+        RU_CONFIG_DIR="$env_root/config/ru" RU_STATE_DIR="$env_root/state/ru" RU_CACHE_DIR="$env_root/cache/ru" \
+        RU_PROJECTS_DIR="$env_root/projects" RU_LAYOUT=flat AGENT_SWEEP_SECRET_SCAN=block \
+        NTM_MOCK_SCENARIO="$scenario" NTM_MOCK_REPO="$repo_path" \
+        NTM_MOCK_STATE_FILE="$env_root/ntm.state" NTM_MOCK_LAST_PROMPT="$env_root/ntm.prompt" \
+        NTM_MOCK_ARGS_LOG="$env_root/ntm.args" NTM_MOCK_WORK_FILE="$work_file" \
+        NTM_MOCK_PACKAGE_NAME="$package_name" NTM_MOCK_PACKAGE_VERSION=1.0.1 NTM_MOCK_REJECT_PUSH="$reject" \
+        GIT_TRACE="$env_root/git.trace" \
+        bash "$E2E_RU_SCRIPT" "$command" --agent=codex --timeout="$cli_timeout" --json --non-interactive \
+        "${command_args[@]}" "$@" > "$env_root/cli.stdout" 2> "$env_root/cli.stderr"
+}
+
+assert_ai_cli_common_results() {
+    local command="$1" scenario env_root repo_path before after result session rc evidence key
+    if [[ "$command" == ai-sync ]]; then key=repos; else key=results; fi
+    for scenario in session_work ok timeout; do
+        env_root=$(create_ai_cli_fixture "$command") || return 1
+        repo_path="$env_root/projects/repo"
+        before=$(git -C "$repo_path" rev-parse HEAD)
+        rc=0
+        run_ai_cli_fixture "$env_root" "$command" "$scenario" false --no-push || rc=$?
+        cat "$env_root/cli.stderr" >&2
+        result=$(cat "$env_root/cli.stdout")
+        assert_success "Full $command stdout contains exactly one JSON value" jq -e -s 'length == 1' <<< "$result"
+        session=$(jq -c --arg key "$key" '.data[$key][0]' <<< "$result")
+        assert_equals 1 "$(jq -r '.schema_version' <<< "$session")" "$command retains the common session schema"
+        assert_equals true "$(jq -r '.publication.no_push' <<< "$session")" "$command retains explicit no-push status"
+        assert_equals not_requested "$(jq -r '.publication.status' <<< "$session")" "$command requests no host publication"
+        assert_equals "$repo_path" "$(jq -r '.repo' <<< "$session")" "$command retains the actual repository identity"
+        evidence=$(jq -r '.evidence_dir' <<< "$session")
+        assert_file_exists "$evidence/prompt.txt" "$command preserves the exact requested work on every outcome"
+        assert_file_exists "$evidence/ready.stdout" "$command preserves actual readiness diagnostics on every outcome"
+        if [[ "$scenario" != timeout ]]; then
+            assert_file_exists "$evidence/wait.stdout" "$command preserves actual transition diagnostics when that stage ran"
+        fi
+        assert_not_contains "$(cat "$env_root/git.trace")" ' push ' "$command --no-push makes zero host Git push invocations"
+        assert_equals "$before" "$(git -C "$env_root/receiver.git" rev-parse refs/heads/main)" "$command --no-push preserves the actual receiver"
+        after=$(git -C "$repo_path" rev-parse HEAD)
+        if [[ "$scenario" == session_work ]]; then
+            assert_equals 0 "$rc" "$command accepts verified actual work"
+            assert_equals success "$(jq -r '.status' <<< "$session")" "$command reports verified work success"
+            assert_equals "$after" "$(jq -r '.work.commits[0]' <<< "$session")" "$command retains the full actual commit SHA"
+            assert_not_equals "$before" "$after" "$command actually commits requested content"
+            if [[ "$command" == dep-update ]]; then
+                assert_equals 1.0.1 "$(git -C "$repo_path" show HEAD:package.json | jq -r '.dependencies["example-package"]')" "Controlled dep-update endpoint changes the actual committed manifest"
+            else
+                assert_equals 'actual CLI requested work' "$(git -C "$repo_path" show HEAD:planned.txt)" "Full ai-sync commits actual requested bytes"
+            fi
+        else
+            assert_not_equals 0 "$rc" "$command refuses no-work and timeout outcomes"
+            assert_not_equals success "$(jq -r '.status' <<< "$session")" "$command never promotes a failing session to success"
+            assert_equals failed "$(jq -r '.work.status' <<< "$session")" "$command retains the actual Git-work failure"
+            assert_equals "$before" "$after" "$command failure retains the original actual HEAD"
+            if [[ "$scenario" == timeout ]]; then
+                assert_equals timeout "$(jq -r '.transport.status' <<< "$session")" "$command retains the typed transport timeout"
+            fi
+        fi
+    done
+}
+
+test_ai_sync_cli_common_results() { assert_ai_cli_common_results ai-sync; }
+test_dep_update_cli_common_results() {
+    local scenario env_root repo_path before after result transaction dependency session rc evidence session_evidence
+    for scenario in session_work ok timeout; do
+        env_root=$(create_ai_cli_fixture dep-update) || return 1
+        repo_path="$env_root/projects/repo"
+        before=$(git -C "$repo_path" rev-parse HEAD) || return 1
+        rc=0
+        run_ai_cli_fixture "$env_root" dep-update "$scenario" false --no-push || rc=$?
+        cat "$env_root/cli.stderr" >&2
+        result=$(cat "$env_root/cli.stdout")
+        assert_success "Dependency CLI stdout contains exactly one JSON value" jq -e -s 'length == 1' <<< "$result"
+        transaction=$(jq -c '.data.results[0]' <<< "$result")
+        dependency=$(jq -c '.dependencies[0]' <<< "$transaction")
+        evidence=$(jq -r '.evidence_dir' <<< "$transaction")
+        session=$(cat "$evidence/1/session.stdout") || return 1
+        session_evidence=$(jq -r '.evidence_dir' <<< "$session")
+        assert_equals 1 "$(jq -r '.schema_version' <<< "$session")" "Dependency attempt retains the common session schema"
+        assert_equals true "$(jq -r '.publication.no_push' <<< "$transaction")" "Dependency transaction retains explicit no-push status"
+        assert_equals not_requested "$(jq -r '.publication.status' <<< "$transaction")" "Dependency transaction requests no host publication"
+        assert_equals "$repo_path" "$(jq -r '.repo' <<< "$transaction")" "Dependency transaction retains the actual original repository identity"
+        assert_not_equals "$repo_path" "$(jq -r '.repo' <<< "$session")" "Dependency agent runs in a separate repository"
+        assert_file_exists "$evidence/requests.json" "Dependency transaction preserves its exact request inventory"
+        assert_file_exists "$session_evidence/prompt.txt" "Dependency attempt preserves its exact agent request"
+        assert_file_exists "$session_evidence/ready.stdout" "Dependency attempt preserves readiness diagnostics"
+        if [[ "$scenario" != timeout ]]; then
+            assert_file_exists "$session_evidence/wait.stdout" "Dependency attempt preserves transition diagnostics"
+        fi
+        assert_not_contains "$(cat "$env_root/git.trace")" ' push ' "Dependency no-push makes zero host push invocations"
+        assert_equals "$before" "$(git -C "$env_root/receiver.git" rev-parse refs/heads/main)" "Dependency no-push preserves the receiver"
+        after=$(git -C "$repo_path" rev-parse HEAD) || return 1
+        if [[ "$scenario" == session_work ]]; then
+            assert_equals 0 "$rc" "Dependency CLI accepts the individually verified update"
+            assert_equals success "$(jq -r '.status' <<< "$transaction")" "Dependency transaction reports success"
+            assert_equals 1 "$(jq -r '.deps_updated' <<< "$transaction")" "Dependency count reflects one verified promoted update"
+            assert_equals updated "$(jq -r '.status' <<< "$dependency")" "Per-dependency receipt reports a retained update"
+            assert_equals "$after" "$(jq -r '.commit' <<< "$dependency")" "Dependency receipt binds the actual promoted commit"
+            assert_equals "$after" "$(cat "$env_root/ntm.state.tested")" "Real host test completed on the exact promoted commit"
+            assert_equals 1.0.1 "$(git -C "$repo_path" show HEAD:package.json | jq -r '.dependencies["example-package"]')" "Dependency update commits the actual target manifest version"
+            assert_equals 1.0.1 "$(git -C "$repo_path" show HEAD:package-lock.json | jq -r '.packages["node_modules/example-package"].version')" "Dependency update commits the actual target lock version"
+            assert_equals 1.0.1 "$(jq -r '.installed.actual_version' <<< "$dependency")" "Installed-payload evidence records the actual target version"
+        else
+            assert_not_equals 0 "$rc" "Dependency no-op and timeout are failures"
+            assert_not_equals updated "$(jq -r '.status' <<< "$dependency")" "Unverified work is never a successful dependency update"
+            assert_equals 0 "$(jq -r '.deps_updated' <<< "$transaction")" "Uncompleted dependency attempts do not inflate update counts"
+            assert_equals failed "$(jq -r '.work.status' <<< "$session")" "Dependency attempt preserves actual Git-work failure"
+            assert_equals "$before" "$after" "Failed dependency attempt preserves the original branch"
+            if [[ "$scenario" == timeout ]]; then
+                assert_equals timeout "$(jq -r '.transport.status' <<< "$session")" "Dependency attempt preserves transport timeout"
+            fi
+        fi
+    done
+}
+
+test_ai_sync_cli_requested_content_is_not_replaceable() {
+    local scenario env_root repo_path before after result session rc evidence
+    for scenario in session_work session_discard_requested session_revert_requested session_extra_requested; do
+        env_root=$(create_ai_cli_fixture ai-sync) || return 1
+        repo_path="$env_root/projects/repo"
+        git -C "$repo_path" add -- planned.txt || return 1
+        git -C "$repo_path" commit -qm 'Tracked requested-content baseline' || return 1
+        before=$(git -C "$repo_path" rev-parse HEAD) || return 1
+        printf 'original partial staged version\n' > "$repo_path/planned.txt"
+        git -C "$repo_path" add -- planned.txt || return 1
+        cp "$repo_path/.git/index" "$env_root/before.index.raw" || return 1
+        printf 'original complete working version\nsecond requested line\n' > "$repo_path/planned.txt"
+        cp "$repo_path/planned.txt" "$env_root/before.planned.raw" || return 1
+        rc=0
+        run_ai_cli_fixture "$env_root" ai-sync "$scenario" false --no-push || rc=$?
+        cat "$env_root/cli.stderr" >&2
+        result=$(cat "$env_root/cli.stdout")
+        assert_success "Requested-content consumer stdout is exactly one JSON value" jq -e -s 'length == 1' <<< "$result"
+        session=$(jq -c '.data.repos[0]' <<< "$result")
+        evidence=$(jq -r '.evidence_dir' <<< "$session")
+        after=$(git -C "$repo_path" rev-parse HEAD) || return 1
+        assert_not_equals "$before" "$after" "Both controlled endpoints make actual useful nonempty commits"
+        assert_equals "$after" "$(jq -r '.work.commits[-1]' <<< "$session")" "Typed consumer records the exact actual final provider commit"
+        assert_equals idle "$(jq -r '.transport.status' <<< "$session")" "Controlled idle transport is distinct from verified requested work"
+        assert_equals '[]' "$(jq -c '.work.remaining_paths' <<< "$session")" "Both actual provider outcomes have clean working state"
+        assert_success "Runtime retains the exact original staged index" cmp "$env_root/before.index.raw" "$evidence/before.index.raw"
+        assert_success "Runtime retains the exact original raw working bytes" cmp "$env_root/before.planned.raw" "$evidence/before-files/planned.txt"
+        assert_not_contains "$(cat "$env_root/git.trace")" ' push ' "Content validation performs no host push in no-push mode"
+        if [[ "$scenario" == session_work ]]; then
+            assert_equals 0 "$rc" "One real working-version commit accepts a partially staged request"
+            assert_equals success "$(jq -r '.work.status' <<< "$session")" "Original requested bytes satisfy actual work validation"
+            assert_equals true "$(jq -r '.work.requested_content_verified' <<< "$session")" "Successful content verification is explicit"
+            git -C "$repo_path" show HEAD:planned.txt > "$env_root/committed.planned.raw" || return 1
+            assert_success "Actual candidate contains exact original working bytes" cmp "$env_root/before.planned.raw" "$env_root/committed.planned.raw"
+            assert_equals 1 "$(jq '.work.commits | length' <<< "$session")" "Original partial staged version does not force an extra commit"
+        else
+            assert_equals 1 "$rc" "Discarded requested bytes fail the full CLI despite nonempty clean work"
+            assert_equals failed "$(jq -r '.work.status' <<< "$session")" "Unrelated commits do not satisfy requested work"
+            if [[ "$scenario" == session_extra_requested ]]; then
+                assert_equals 'Final candidate contains unrequested file changes' "$(jq -r '.work.error' <<< "$session")" "Typed failure distinguishes extra edits from lost requested bytes"
+                assert_equals '[]' "$(jq -c '.work.unpreserved_requests' <<< "$session")" "Extra-edit refusal does not invent missing requested paths"
+                assert_not_equals "$(jq -r '.work.requested_tree' <<< "$session")" "$(jq -r '.work.after_tree' <<< "$session")" "Actual final tree differs from the captured commit-only request"
+                assert_equals 'unrequested extra controlled provider work' "$(git -C "$repo_path" show HEAD:unrelated.txt)" "Refusal retains actual extra provider-created work"
+            else
+                assert_equals 'Original requested content is missing from the final candidate' "$(jq -r '.work.error' <<< "$session")" "Typed failure identifies the actual requested-content loss"
+                assert_equals planned.txt "$(jq -r '.work.unpreserved_requests[0].path' <<< "$session")" "Typed failure names the unpreserved request"
+                assert_equals 'useful unrelated controlled provider work' "$(git -C "$repo_path" show HEAD:unrelated.txt)" "Failure retains useful provider-created commits"
+            fi
+            assert_equals "$after" "$(git -C "$repo_path" rev-parse HEAD)" "Full CLI failure never rolls back useful local work"
+            if [[ "$scenario" == session_revert_requested ]]; then
+                assert_equals 2 "$(jq '.work.commits | length' <<< "$session")" "Commit-then-revert keeps both actual provider commits"
+                git -C "$repo_path" show "$(jq -r '.work.commits[0]' <<< "$session"):planned.txt" > "$env_root/first-committed.planned.raw" || return 1
+                assert_success "Historical requested bytes were actually committed before the revert" cmp "$env_root/before.planned.raw" "$env_root/first-committed.planned.raw"
+            fi
+        fi
+    done
+}
+
+test_ai_cli_host_publication_success_and_refusal() {
+    local command mode env_root repo_path before after result session key rc
+    for command in ai-sync dep-update; do
+        if [[ "$command" == ai-sync ]]; then key=repos; else key=results; fi
+        for mode in false true; do
+            env_root=$(create_ai_cli_fixture "$command") || return 1
+            repo_path="$env_root/projects/repo"
+            before=$(git -C "$repo_path" rev-parse HEAD)
+            rc=0
+            run_ai_cli_fixture "$env_root" "$command" session_work "$mode" || rc=$?
+            cat "$env_root/cli.stderr" >&2
+            result=$(cat "$env_root/cli.stdout")
+            assert_success "Full $command publication stdout remains one JSON value" jq -e -s 'length == 1' <<< "$result"
+            session=$(jq -c --arg key "$key" '.data[$key][0]' <<< "$result")
+            after=$(git -C "$repo_path" rev-parse HEAD)
+            if [[ "$command" == dep-update ]]; then
+                assert_equals updated "$(jq -r '.dependencies[0].status' <<< "$session")" "Dependency publication retains individually verified local work"
+                assert_equals 1 "$(jq -r '.deps_updated' <<< "$session")" "Dependency publication retains the verified update count"
+                assert_equals "$after" "$(jq -r '.dependencies[0].commit' <<< "$session")" "Dependency publication retains the actual promoted commit"
+                assert_equals "$after" "$(cat "$env_root/ntm.state.tested")" "Dependency publication follows host testing of the exact candidate"
+            else
+                assert_equals success "$(jq -r '.work.status' <<< "$session")" "$command preserves verified local work across publication results"
+                assert_equals "$after" "$(jq -r '.work.commits[0]' <<< "$session")" "$command preserves the actual local candidate SHA"
+            fi
+            assert_equals false "$(jq -r '.publication.no_push' <<< "$session")" "$command explicitly requested host publication"
+            assert_file_exists "$env_root/receiver.git/received-updates" "$command invokes the real receiver hook"
+            if [[ "$mode" == false ]]; then
+                assert_equals 0 "$rc" "$command succeeds after real host publication"
+                assert_equals success "$(jq -r '.publication.status' <<< "$session")" "$command retains verified publication success"
+                assert_equals "$after" "$(git -C "$env_root/receiver.git" rev-parse refs/heads/main)" "$command publishes the exact actual candidate"
+            else
+                assert_not_equals 0 "$rc" "$command fails when the actual receiver rejects publication"
+                if [[ "$command" == dep-update ]]; then
+                    assert_equals partial "$(jq -r '.status' <<< "$session")" "Dependency publication refusal retains explicit partial success"
+                else
+                    assert_equals failed "$(jq -r '.status' <<< "$session")" "$command never hides a rejected publication"
+                fi
+                assert_equals failed "$(jq -r '.publication.status' <<< "$session")" "$command preserves typed publication failure"
+                assert_equals "$before" "$(git -C "$env_root/receiver.git" rev-parse refs/heads/main)" "$command refusal preserves the actual receiver ref"
+                assert_contains "$(cat "$(jq -r '.evidence_dir' <<< "$session")/publication.stderr")" 'Controlled CLI receiver refuses' "$command retains actual receiver refusal diagnostics"
+            fi
+        done
+    done
+}
+
+test_ai_cli_dry_run_is_read_only() {
+    local command env_root repo_path before index_before rc result
+    for command in ai-sync dep-update; do
+        env_root=$(create_ai_cli_fixture "$command") || return 1
+        repo_path="$env_root/projects/repo"
+        before=$(git -C "$repo_path" rev-parse HEAD)
+        index_before=$(git hash-object "$repo_path/.git/index")
+        rc=0
+        run_ai_cli_fixture "$env_root" "$command" session_work false --dry-run || rc=$?
+        cat "$env_root/cli.stderr" >&2
+        result=$(cat "$env_root/cli.stdout")
+        assert_equals 0 "$rc" "$command dry-run returns success"
+        assert_success "$command dry-run stdout is exactly one JSON value" jq -e -s 'length == 1' <<< "$result"
+        assert_equals "$before" "$(git -C "$repo_path" rev-parse HEAD)" "$command dry-run preserves actual HEAD"
+        assert_equals "$index_before" "$(git hash-object "$repo_path/.git/index")" "$command dry-run preserves the exact actual index"
+        assert_file_not_exists "$env_root/ntm.args" "$command dry-run never invokes the controlled NTM endpoint"
+        assert_file_not_exists "$env_root/receiver.git/received-updates" "$command dry-run never enters a receiver hook"
+    done
+}
+
+test_dep_update_cli_relative_repo_preserves_physical_identity() {
+    local env_root repo_path before after rc=0 result session
+    env_root=$(create_ai_cli_fixture dep-update) || return 1
+    repo_path="$env_root/projects/repo"
+    before=$(git -C "$repo_path" rev-parse HEAD)
+    (
+        cd "$env_root/projects" || exit 1
+        run_ai_cli_fixture "$env_root" dep-update session_work false --repo=./repo --no-push
+    ) || rc=$?
+    cat "$env_root/cli.stderr" >&2
+    result=$(cat "$env_root/cli.stdout")
+    assert_success "Relative-path consumer stdout is exactly one JSON value" jq -e -s 'length == 1' <<< "$result"
+    session=$(jq -c '.data.results[0]' <<< "$result")
+    after=$(git -C "$repo_path" rev-parse HEAD)
+    assert_not_equals "$before" "$after" "Relative-path endpoint creates an actual requested commit"
+    assert_equals 1.0.1 "$(git -C "$repo_path" show HEAD:package.json | jq -r '.dependencies["example-package"]')" "Relative-path endpoint actually updates committed dependency bytes"
+    assert_equals 0 "$rc" "Documented relative --repo path accepts verified actual work"
+    assert_equals success "$(jq -r '.status' <<< "$session")" "Relative identity cannot turn completed work into a failure"
+    assert_equals "$repo_path" "$(jq -r '.repo' <<< "$session")" "Consumer binds the actual physical repository identity"
+    assert_equals "$after" "$(jq -r '.dependencies[0].commit' <<< "$session")" "Relative-path consumer preserves the exact actual commit SHA"
+    assert_equals "$after" "$(cat "$env_root/ntm.state.tested")" "Relative-path update passes a real host test on the promoted commit"
+    assert_equals 1.0.1 "$(git -C "$repo_path" show HEAD:package-lock.json | jq -r '.packages["node_modules/example-package"].version')" "Relative-path update commits the verified lock version"
+    assert_equals true "$(jq -r '.publication.no_push' <<< "$session")" "Relative-path consumer preserves explicit no-push evidence"
+    assert_equals "$before" "$(git -C "$env_root/receiver.git" rev-parse refs/heads/main)" "Relative-path no-push preserves the actual receiver"
+    assert_not_contains "$(cat "$env_root/git.trace")" ' push ' "Relative-path no-push invokes no host Git push"
+}
+
+test_dep_update_cli_configured_repo_uses_verified_transactions() {
+    local env_root repo_path before after rc=0 result transaction
+    env_root=$(create_ai_cli_fixture dep-update) || return 1
+    repo_path="$env_root/projects/repo"
+    before=$(git -C "$repo_path" rev-parse HEAD) || return 1
+    AI_CLI_USE_CONFIGURED=true run_ai_cli_fixture "$env_root" dep-update session_work false --no-push || rc=$?
+    cat "$env_root/cli.stderr" >&2
+    result=$(cat "$env_root/cli.stdout")
+    assert_success "Configured-repository CLI stdout is exactly one JSON value" jq -e -s 'length == 1' <<< "$result"
+    assert_equals 0 "$rc" "Configured-repository dependency update succeeds"
+    assert_equals 1 "$(jq '.data.results | length' <<< "$result")" "Configured selection accounts for exactly one repository"
+    transaction=$(jq -c '.data.results[0]' <<< "$result")
+    after=$(git -C "$repo_path" rev-parse HEAD) || return 1
+    assert_not_equals "$before" "$after" "Configured selection promotes actual dependency work"
+    assert_equals "$repo_path" "$(jq -r '.repo' <<< "$transaction")" "Configured selection binds the physical repository"
+    assert_equals success "$(jq -r '.status' <<< "$transaction")" "Configured selection returns verified transaction success"
+    assert_equals 1 "$(jq -r '.deps_updated' <<< "$transaction")" "Configured selection counts the individually verified update"
+    assert_equals updated "$(jq -r '.dependencies[0].status' <<< "$transaction")" "Configured selection includes a retained dependency receipt"
+    assert_equals "$after" "$(jq -r '.dependencies[0].commit' <<< "$transaction")" "Configured receipt binds the promoted commit"
+    assert_equals "$after" "$(cat "$env_root/ntm.state.tested")" "Configured selection runs host tests on the exact promoted commit"
+    assert_equals 1.0.1 "$(git -C "$repo_path" show HEAD:package.json | jq -r '.dependencies["example-package"]')" "Configured selection commits the actual manifest version"
+    assert_equals 1.0.1 "$(git -C "$repo_path" show HEAD:package-lock.json | jq -r '.packages["node_modules/example-package"].version')" "Configured selection commits the actual lock version"
+    assert_equals true "$(jq -r '.publication.no_push' <<< "$transaction")" "Configured selection retains no-push protection"
+    assert_equals "$before" "$(git -C "$env_root/receiver.git" rev-parse refs/heads/main)" "Configured no-push preserves the receiver"
+    assert_not_contains "$(cat "$env_root/git.trace")" ' push ' "Configured no-push invokes no host push"
+}
+
+test_ai_sync_cli_validates_agent_timeout_and_blocks_pane_push() {
+    local env_root repo_path before rc=0 result
+    env_root=$(create_ai_cli_fixture ai-sync) || return 1
+    repo_path="$env_root/projects/repo"
+    before=$(git -C "$repo_path" rev-parse HEAD) || return 1
+
+    # Invalid agent and timeout must fail closed with exit 4 even under --dry-run
+    rc=0
+    env PATH="$env_root/controlled-bin:$E2E_ORIGINAL_PATH" CI=true RU_CHECK_UPDATES=false \
+        RU_CONFIG_DIR="$env_root/config/ru" RU_STATE_DIR="$env_root/state/ru" RU_PROJECTS_DIR="$env_root/projects" \
+        bash "$E2E_RU_SCRIPT" ai-sync --dry-run --agent=bogus --json > "$env_root/bad-agent.stdout" 2> "$env_root/bad-agent.stderr" || rc=$?
+    assert_equals 4 "$rc" "ai-sync rejects unknown --agent with exit 4"
+
+    rc=0
+    env PATH="$env_root/controlled-bin:$E2E_ORIGINAL_PATH" CI=true RU_CHECK_UPDATES=false \
+        RU_CONFIG_DIR="$env_root/config/ru" RU_STATE_DIR="$env_root/state/ru" RU_PROJECTS_DIR="$env_root/projects" \
+        bash "$E2E_RU_SCRIPT" ai-sync --dry-run --timeout=0 --json > "$env_root/bad-timeout.stdout" 2> "$env_root/bad-timeout.stderr" || rc=$?
+    assert_equals 4 "$rc" "ai-sync rejects --timeout=0 with exit 4"
+
+    rc=0
+    env PATH="$env_root/controlled-bin:$E2E_ORIGINAL_PATH" CI=true RU_CHECK_UPDATES=false \
+        RU_CONFIG_DIR="$env_root/config/ru" RU_STATE_DIR="$env_root/state/ru" RU_PROJECTS_DIR="$env_root/projects" \
+        bash "$E2E_RU_SCRIPT" ai-sync --dry-run --timeout=abc --json > "$env_root/bad-timeout2.stdout" 2> "$env_root/bad-timeout2.stderr" || rc=$?
+    assert_equals 4 "$rc" "ai-sync rejects non-numeric --timeout with exit 4"
+
+    # Missing selected provider binary (gemini absent in minimal PATH) exits 3
+    mkdir -p "$env_root/no-gemini-bin"
+    local tool
+    for tool in bash git jq ntm tmux; do
+        local found
+        found=$(PATH="$env_root/controlled-bin:$E2E_ORIGINAL_PATH" type -P "$tool" 2>/dev/null || true)
+        [[ -n "$found" ]] && ln -sf "$found" "$env_root/no-gemini-bin/$tool"
+    done
+    rc=0
+    env PATH="$env_root/no-gemini-bin" CI=true RU_CHECK_UPDATES=false \
+        RU_CONFIG_DIR="$env_root/config/ru" RU_STATE_DIR="$env_root/state/ru" RU_PROJECTS_DIR="$env_root/projects" \
+        bash "$E2E_RU_SCRIPT" ai-sync --dry-run --agent=gemini --json > "$env_root/no-gemini.stdout" 2> "$env_root/no-gemini.stderr" || rc=$?
+    assert_equals 3 "$rc" "ai-sync exits 3 when selected provider CLI is missing"
+
+    # Verify --no-push passes --pane-env GIT_ALLOW_PROTOCOL= and that Git refuses any push under that env
+    rc=0
+    run_ai_cli_fixture "$env_root" ai-sync session_work false --no-push || rc=$?
+    assert_equals 0 "$rc" "ai-sync --no-push succeeds on verified local commit"
+    assert_success "ai-sync passes empty GIT_ALLOW_PROTOCOL into spawned pane" grep -qF -- "--pane-env GIT_ALLOW_PROTOCOL=" "$env_root/ntm.args"
+    local push_rc=0
+    GIT_ALLOW_PROTOCOL='' git -C "$repo_path" push origin main > "$env_root/pane-push.stdout" 2> "$env_root/pane-push.stderr" || push_rc=$?
+    assert_not_equals 0 "$push_rc" "Real git push under pane GIT_ALLOW_PROTOCOL= is refused"
+    assert_equals "$before" "$(git -C "$env_root/receiver.git" rev-parse refs/heads/main)" "Blocked pane push leaves bare receiver untouched"
+}
+
+test_dep_update_cli_validates_options_unsupported_managers_and_missing_jq() {
+    local env_root repo_path rc=0 out_cfg out_single
+    env_root=$(create_ai_cli_fixture dep-update) || return 1
+    repo_path="$env_root/projects/repo"
+
+    # Option validation fails closed with exit 4 even under --dry-run
+    rc=0
+    env PATH="$env_root/controlled-bin:$E2E_ORIGINAL_PATH" CI=true RU_CHECK_UPDATES=false \
+        RU_CONFIG_DIR="$env_root/config/ru" RU_STATE_DIR="$env_root/state/ru" RU_PROJECTS_DIR="$env_root/projects" \
+        bash "$E2E_RU_SCRIPT" dep-update --dry-run --timeout=0 --json > "$env_root/dep-bad-t.stdout" 2> "$env_root/dep-bad-t.stderr" || rc=$?
+    assert_equals 4 "$rc" "dep-update rejects --timeout=0 with exit 4"
+
+    rc=0
+    env PATH="$env_root/controlled-bin:$E2E_ORIGINAL_PATH" CI=true RU_CHECK_UPDATES=false \
+        RU_CONFIG_DIR="$env_root/config/ru" RU_STATE_DIR="$env_root/state/ru" RU_PROJECTS_DIR="$env_root/projects" \
+        bash "$E2E_RU_SCRIPT" dep-update --dry-run --max-fix-attempts=0 --json > "$env_root/dep-bad-a.stdout" 2> "$env_root/dep-bad-a.stderr" || rc=$?
+    assert_equals 4 "$rc" "dep-update rejects --max-fix-attempts=0 with exit 4"
+
+    # Default configured mode and --repo mode reach the same repo and produce identical dry-run outdated plans
+    rc=0
+    AI_CLI_USE_CONFIGURED=true run_ai_cli_fixture "$env_root" dep-update ok false --dry-run || rc=$?
+    assert_equals 0 "$rc" "Configured dep-update --dry-run exits 0 for valid npm scan"
+    out_cfg=$(cat "$env_root/cli.stdout")
+    rc=0
+    AI_CLI_USE_CONFIGURED=false run_ai_cli_fixture "$env_root" dep-update ok false --dry-run || rc=$?
+    assert_equals 0 "$rc" "--repo dep-update --dry-run exits 0 for valid npm scan"
+    out_single=$(cat "$env_root/cli.stdout")
+    assert_equals "$(jq -c '.data' <<< "$out_cfg")" "$(jq -c '.data' <<< "$out_single")" \
+        "Configured mode and --repo mode select identical repo and dry-run plan"
+
+    # Unsupported managers (Maven, Gradle, pip) fail closed with typed unsupported_scan errors (never empty current set)
+    local unsup_repo="$env_root/projects/polyglot-unsupported"
+    mkdir -p "$unsup_repo"
+    git -C "$unsup_repo" init -b main >/dev/null 2>&1
+    git -C "$unsup_repo" config user.name "Test"
+    git -C "$unsup_repo" config user.email "test@example.com"
+    printf '<project/>\n' > "$unsup_repo/pom.xml"
+    printf 'plugins {}\n' > "$unsup_repo/build.gradle"
+    printf 'requests==2.31.0\n' > "$unsup_repo/requirements.txt"
+    git -C "$unsup_repo" add pom.xml build.gradle requirements.txt && git -C "$unsup_repo" commit -m "init" >/dev/null 2>&1
+    rc=0
+    env PATH="$env_root/controlled-bin:$E2E_ORIGINAL_PATH" CI=true RU_CHECK_UPDATES=false \
+        RU_CONFIG_DIR="$env_root/config/ru" RU_STATE_DIR="$env_root/state/ru" RU_PROJECTS_DIR="$env_root/projects" \
+        bash "$E2E_RU_SCRIPT" dep-update --dry-run --agent=codex "--repo=$unsup_repo" --json > "$env_root/unsup.stdout" 2> "$env_root/unsup.stderr" || rc=$?
+    assert_equals 1 "$rc" "Maven/Gradle/pip repo fails closed with exit 1 instead of pretending current"
+    assert_success "Unsupported managers emit typed unsupported_scan errors" \
+        jq -e '.data.failed == 1 and .data.processed == 0 and (.data.results[0].scan.results | map(select(.error_code == "unsupported_scan") | .manager) | sort) == ["gradle","maven","pip"]' \
+        "$env_root/unsup.stdout"
+
+    # Missing jq fails closed with exit 3 and typed JSON error envelope
+    mkdir -p "$env_root/no-jq-bin"
+    local tool found
+    for tool in bash cat date dirname git mktemp ntm codex perl python3 rm tr; do
+        found=$(PATH="$env_root/controlled-bin:$E2E_ORIGINAL_PATH" type -P "$tool" 2>/dev/null || true)
+        [[ -n "$found" ]] && ln -sf "$found" "$env_root/no-jq-bin/$tool"
+    done
+    rc=0
+    env PATH="$env_root/no-jq-bin" CI=true RU_CHECK_UPDATES=false \
+        RU_CONFIG_DIR="$env_root/config/ru" RU_STATE_DIR="$env_root/state/ru" RU_PROJECTS_DIR="$env_root/projects" \
+        bash "$E2E_RU_SCRIPT" dep-update --dry-run --agent=codex "--repo=$repo_path" --json > "$env_root/no-jq.stdout" 2> "$env_root/no-jq.stderr" || rc=$?
+    assert_equals 3 "$rc" "dep-update without jq exits 3"
+    assert_success "dep-update without jq emits valid JSON error envelope" \
+        jq -e '._meta.exit_code == 3 and .command == "dep-update" and (.data.error.reason | length > 0)' "$env_root/no-jq.stdout"
+}
+
 # Run tests
 #------------------------------------------------------------------------------
 
@@ -365,6 +902,15 @@ log_suite_start "E2E Tests: session driver"
 run_test test_local_driver_full_cycle
 run_test test_parallel_sessions
 run_test test_session_interrupt_recovery
+run_test test_ai_sync_cli_common_results
+run_test test_ai_sync_cli_requested_content_is_not_replaceable
+run_test test_dep_update_cli_common_results
+run_test test_ai_cli_host_publication_success_and_refusal
+run_test test_ai_cli_dry_run_is_read_only
+run_test test_dep_update_cli_relative_repo_preserves_physical_identity
+run_test test_dep_update_cli_configured_repo_uses_verified_transactions
+run_test test_ai_sync_cli_validates_agent_timeout_and_blocks_pane_push
+run_test test_dep_update_cli_validates_options_unsupported_managers_and_missing_jq
 
 print_results
 exit "$(get_exit_code)"

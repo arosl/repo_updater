@@ -70,6 +70,10 @@ EXTRACT_FILE=$(mktemp)
 # Extract array_contains
 awk '/^array_contains\(\) \{/,/^}/' "$RU_SCRIPT" > "$EXTRACT_FILE"
 
+# Extract run_with_input (ru's stdin helper, used by the functions below)
+awk '/^_ru_input_bytes\(\) \{/,/^}/' "$RU_SCRIPT" >> "$EXTRACT_FILE"
+awk '/^run_with_input\(\) \{/,/^}/' "$RU_SCRIPT" >> "$EXTRACT_FILE"
+
 # Extract json functions
 awk '/^json_get_field\(\) \{/,/^}/' "$RU_SCRIPT" >> "$EXTRACT_FILE"
 awk '/^json_escape\(\) \{/,/^}/' "$RU_SCRIPT" >> "$EXTRACT_FILE"
@@ -394,7 +398,7 @@ test_save_state_atomic_write() {
     save_agent_sweep_state "in_progress"
 
     local tmp_files
-    tmp_files=$(find "${AGENT_SWEEP_STATE_DIR}" -name "*.tmp.*" 2>/dev/null | wc -l)
+    tmp_files=$(find "${AGENT_SWEEP_STATE_DIR}" -name "*.tmp.*" 2>/dev/null | wc -l | tr -d ' ')
     assert_equals "0" "$tmp_files" "No temp files should remain"
 }
 
@@ -684,7 +688,7 @@ test_artifacts_activity_log() {
     assert_file_exists "${artifact_dir}/activity.ndjson"
 
     local lines
-    lines=$(wc -l < "${artifact_dir}/activity.ndjson")
+    lines=$(wc -l < "${artifact_dir}/activity.ndjson" | tr -d ' ')
     assert_equals "2" "$lines"
 }
 

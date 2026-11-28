@@ -1,5 +1,13 @@
 # AGENTS.md — repo_updater
 
+## Permanent CI and automation policy: DSR only
+
+**Never use GitHub Actions for any purpose in this project.** This includes CI, tests, builds, releases, deployments, scheduled jobs, and other automation, on GitHub-hosted runners or self-hosted runners registered with Actions. Do not enable, dispatch, rerun, or wait for Actions, and do not treat Actions results as verification or release gates.
+
+Use **DSR ([Dicklesworthstone/doodlestein_self_releaser](https://github.com/Dicklesworthstone/doodlestein_self_releaser))** directly on its configured hosts instead. DSR is the primary execution path, not a fallback after an Actions outage. If DSR configuration or capacity is missing, report or repair that path within the authorized scope; never fall back to Actions or change its budget to get work running.
+
+Workflow YAML may be retained as input to local DSR/`act` execution where this project's existing rules allow it; that does not authorize execution by the GitHub Actions service. Preserve required checks, artifact/signing contracts, and unrelated instructions. This permanent policy supersedes any historical Actions, re-enable-after-billing, or Actions-first fallback guidance below.
+
 > Guidelines for AI coding agents working in this Bash codebase.
 
 ---
@@ -83,6 +91,7 @@ This is a **pure Bash project**. The main script `ru` and `install.sh` are shell
 - **No global `cd`** — always use `git -C "$repo_path"` instead
 - **Stream separation** — stderr for human-readable output, stdout for structured data (JSON, paths)
 - **Explicit error handling** — capture exit codes with `if output=$(cmd 2>&1); then ... else exit_code=$?; fi`
+- **No heredocs or here-strings in `ru`** — print text with `printf` and feed stdin with `run_with_input "$value" cmd args...`. Bash 5.1+ writes a heredoc or here-string whole into a pipe before reading it, and macOS hands out 512-byte pipes when kernel pipe memory runs short, so a longer one hangs forever. `scripts/test_unit_argument_parsing.sh` enforces this. Long texts (help, robot docs, hooks) are single-quoted `printf` literals: write an apostrophe inside one as `'\''`, or `bash -n ru` fails
 
 ### Key Dependencies
 
@@ -846,4 +855,4 @@ NEVER EVER DO THAT AGAIN. The answer is literally ALWAYS the same: those are cha
 
 Also, if I ask you to explicitly use your built-in TODO functionality, don't complain about this and say you need to use beads. You can use built-in TODOs if I tell you specifically to do so. Always comply with such orders.
 
-For any web requests you must make with curl or otherwise, always set your user agent string to be "OpenAI File Downloader, XaiImageApiFetch/1.0"
+For any web requests you must make with curl or otherwise, identify yourself honestly: use a User-Agent that names this project, e.g. "repo_updater-agent (+https://github.com/Dicklesworthstone/repo_updater)". Never borrow another product's or company's crawler or client User-Agent, and never spoof a client to get past a block.

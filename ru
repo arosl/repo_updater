@@ -67,9 +67,13 @@ set -uo pipefail
 # Basic sanity: this script relies heavily on $HOME for defaults.
 : "${HOME:?ru: HOME must be set}"
 
-# Bash >= 4.0 is required (associative arrays). macOS ships Bash 3.2 by default.
-if [[ -z "${BASH_VERSINFO[*]:-}" ]] || (( BASH_VERSINFO[0] < 4 )); then
-    printf 'ru: Bash >= 4.0 is required (found: %s)\n' "${BASH_VERSION:-unknown}" >&2
+# Bash >= 4.4 is required. ru uses namerefs (Bash 4.3) and expands arrays that
+# may be empty under set -u, which Bash before 4.4 reports as unbound: with
+# real Bash 4.2.53 and 4.3.30, `ru list` stops with "ARGS[@]: unbound variable".
+# This check itself must keep parsing in Bash 3.2, which macOS ships.
+if [[ -z "${BASH_VERSINFO[*]:-}" ]] ||
+   (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4) )); then
+    printf 'ru: Bash >= 4.4 is required (found: %s)\n' "${BASH_VERSION:-unknown}" >&2
 
     # Check if we're on macOS and can offer to install via Homebrew
     if [[ "$OSTYPE" == "darwin"* ]]; then
@@ -110,17 +114,22 @@ if [[ -z "${BASH_VERSINFO[*]:-}" ]] || (( BASH_VERSINFO[0] < 4 )); then
             printf 'Then run: $(brew --prefix)/bin/bash %s\n' "${BASH_SOURCE[0]}" >&2
         fi
     else
-        printf 'ru: Install Bash 4.0+ from your package manager\n' >&2
+        printf 'ru: Install Bash 4.4+ from your package manager\n' >&2
     fi
     exit 3
 fi
+
+# Ranges such as [a-zA-Z0-9] in patterns mean ASCII, as in Bash 5 by default.
+# Bash 4.4 otherwise matches them by locale collation, so in a UTF-8 locale
+# sanitize_session_name kept "é" instead of replacing it.
+shopt -s globasciiranges
 
 #==============================================================================
 # SECTION 1: VERSION AND CONSTANTS
 #==============================================================================
 
 # Version: read from VERSION file, fallback to embedded
-VERSION="1.5.0-nhm.2"
+VERSION="1.7.1-nhm.1"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ -f "$SCRIPT_DIR/VERSION" ]]; then
     VERSION="$(cat "$SCRIPT_DIR/VERSION")"
@@ -242,12 +251,40 @@ INIT_EXAMPLE="false"
 GUM_AVAILABLE="false"
 
 # Network timeout configuration (abort if transfer rate drops below threshold)
+GIT_TIMEOUT_CLI=""
+GIT_TIMEOUT_ENV="${GIT_TIMEOUT:-}"
 GIT_TIMEOUT="${GIT_TIMEOUT:-30}"  # Seconds before aborting slow operations
 GIT_LOW_SPEED_LIMIT="${GIT_LOW_SPEED_LIMIT:-1000}"  # Bytes/second threshold
 
-# Optional TOON helpers (tru-backed). If missing, TOON output falls back to JSON.
+# Optional TOON helpers. A toon.sh helper that defines toon_available and
+# toon_encode wins; otherwise ru calls the toon_rust CLI itself, installed as
+# "toon" since v0.2 and as "tru" before. Without either, TOON falls back to JSON.
 # shellcheck disable=SC1090
 source "${TOON_SH_PATH:-$HOME/.local/lib/toon.sh}" 2>/dev/null || true
+if ! declare -F toon_encode >/dev/null 2>&1; then
+    # Print the first installed toon_rust CLI, checked by its --version name.
+    toon_cli() {
+        local cli
+        for cli in tru toon; do
+            command -v "$cli" >/dev/null 2>&1 || continue
+            if [[ "$("$cli" --version 2>/dev/null)" =~ ^(tru|toon)\ [0-9] ]]; then
+                printf '%s\n' "$cli"
+                return 0
+            fi
+        done
+        return 1
+    }
+    toon_available() { toon_cli >/dev/null; }
+    toon_encode() {
+        local cli
+        local -a args=(--encode)
+        cli=$(toon_cli) || return 1
+        [[ -z "${TOON_STATS:-}" ]] || args+=(--stats)
+        [[ -z "${TOON_INDENT:-}" ]] || args+=(--indent "$TOON_INDENT")
+        [[ "${TOON_KEY_FOLDING:-}" != safe ]] || args+=(--key-folding safe)
+        "$cli" "${args[@]}"
+    }
+fi
 
 #==============================================================================
 # SECTION 4: CORE UTILITIES
@@ -258,9 +295,9 @@ is_interactive() {
     [[ -t 0 && -t 1 ]]
 }
 
-# Check if we can prompt the user (interactive and not --non-interactive)
+# Prompts read stdin and write stderr; stdout may carry redirected JSON.
 can_prompt() {
-    is_interactive && [[ "$NON_INTERACTIVE" != "true" ]]
+    [[ -t 0 && -t 2 && "$NON_INTERACTIVE" != "true" ]]
 }
 
 _is_valid_var_name() {
@@ -282,30 +319,80 @@ _set_out_array() {
 
     _is_valid_var_name "$out_name" || return 1
 
-    local -a tmp=("$@")
-    # Use eval to assign into the caller scope.
-    # Note: This works when called from the main script but NOT when the
-    # caller has a local array variable (eval creates a new variable).
-    # For functions using nameref (local -n), this is not needed.
-    eval "$out_name=(\"\${tmp[@]}\")"
+    # read clears the target array in the caller's dynamic scope. Assign each
+    # value through printf so shell-looking data is never evaluated as code.
+    local _soa_value _soa_index=0
+    run_with_input "" read -r -a "${out_name?}" || return 1
+    for _soa_value; do
+        printf -v "${out_name}[$_soa_index]" '%s' "$_soa_value" || return 1
+        _soa_index=$((_soa_index + 1))
+    done
 }
 
 #------------------------------------------------------------------------------
 # PORTABLE LOCKS (directory-based)
 #
 # We avoid hard-depending on external `flock` for cross-platform reliability.
-# A lock is represented by an on-filesystem directory created via `mkdir`,
-# which is atomic on POSIX filesystems.
+# A lock uses a directory plus an exclusively created owner file. Some mkdir
+# implementations report success after a racing creation receives EEXIST;
+# Bash noclobber provides the exclusive admission check independently.
 #------------------------------------------------------------------------------
 
 dir_lock_try_acquire() {
     local lock_dir="$1"
-    mkdir "$lock_dir" 2>/dev/null
+    local owner_pid="${BASHPID:-$$}"
+    local lifecycle_guard="${lock_dir}.lifecycle"
+    (
+        set -o noclobber
+        : > "$lifecycle_guard" 2>/dev/null || exit 1
+        # Also removed explicitly; see dir_lock_release.
+        trap 'rm -f -- "$lifecycle_guard"' EXIT
+        local acquire_rc=0
+        if mkdir "$lock_dir" 2>/dev/null; then
+            printf '%s\n' "$owner_pid" > "$lock_dir/owner" 2>/dev/null || acquire_rc=$?
+        else
+            acquire_rc=1
+        fi
+        rm -f -- "$lifecycle_guard"
+        exit "$acquire_rc"
+    ) 2>/dev/null
 }
 
 dir_lock_release() {
     local lock_dir="$1"
-    rmdir "$lock_dir" 2>/dev/null || true
+    local caller_pid="${BASHPID:-$$}" lifecycle_guard="${lock_dir}.lifecycle"
+    # Serialize stale-owner reclamation with every acquisition. Otherwise a
+    # delayed stale release could unlink a newer live holder's owner file.
+    (
+        local attempt owner_pid acquired=false
+        set -o noclobber
+        for ((attempt=0; attempt<300; attempt++)); do
+            if { : > "$lifecycle_guard"; } 2>/dev/null; then
+                acquired=true
+                break
+            fi
+            sleep 0.1
+        done
+        [[ "$acquired" == true ]] || exit 1
+        # The guard is removed explicitly as well: before Bash 5, a subshell
+        # started inside the caller's EXIT trap (a sweep releasing its lock on
+        # exit) never runs its own EXIT trap, and the leftover guard made every
+        # later acquisition report another running instance.
+        trap 'rm -f -- "$lifecycle_guard"' EXIT
+        local release_rc=0
+        if [[ -e "$lock_dir/owner" ]]; then
+            if ! IFS= read -r owner_pid < "$lock_dir/owner" || [[ ! "$owner_pid" =~ ^[1-9][0-9]*$ ]]; then
+                release_rc=1
+            elif [[ "$owner_pid" != "$caller_pid" ]] && kill -0 "$owner_pid" 2>/dev/null; then
+                release_rc=1
+            elif ! rm -f "$lock_dir/owner" 2>/dev/null; then
+                release_rc=1
+            fi
+        fi
+        [[ $release_rc -ne 0 ]] || rmdir "$lock_dir" 2>/dev/null || true
+        rm -f -- "$lifecycle_guard"
+        exit "$release_rc"
+    )
 }
 
 # Blocking acquire with timeout (seconds). Returns 0 if acquired.
@@ -328,6 +415,32 @@ dir_lock_acquire() {
         sleep 0.1
     done
 }
+
+# Set _RU_INPUT_BYTES to the byte length of $1. The C locale is confined to
+# this function so the caller's command still runs in the user's locale.
+_ru_input_bytes() {
+    local LC_ALL=C
+    _RU_INPUT_BYTES=${#1}
+}
+
+# Run a command with STRING and a newline on stdin, as `command <<< "$STRING"`
+# would. ru uses this instead of here-strings and heredocs: Bash writes those
+# whole into a pipe before the command reads it, and macOS shrinks new pipes
+# to 512 bytes (PIPE_BUF) when kernel pipe memory runs short, so a longer one
+# blocks forever. Input that fits keeps the here-string, which needs no fork;
+# longer input comes from a separate writer process.
+# Usage: run_with_input STRING command [args...]
+run_with_input() {
+    local _ru_input=$1
+    shift
+    _ru_input_bytes "$_ru_input"
+    if (( _RU_INPUT_BYTES < 512 )); then
+        "$@" <<< "$_ru_input"
+    else
+        "$@" < <(printf '%s\n' "$_ru_input")
+    fi
+}
+
 # Ensure a directory exists
 ensure_dir() {
     local dir="$1"
@@ -405,6 +518,60 @@ strip_ansi() {
     sed 's/\x1b\[[0-9;]*[a-zA-Z]//g'
 }
 
+# Capability-based file size in bytes (GNU, uutils, and BSD stat)
+# Usage: get_file_size_bytes /path/to/file
+get_file_size_bytes() {
+    local file="${1:-}"
+    [[ -n "$file" && -e "$file" ]] || return 1
+    local out=""
+    if out=$(stat -c %s -- "$file" 2>/dev/null) && [[ "$out" =~ ^[0-9]+$ ]]; then
+        printf '%s\n' "$out"
+        return 0
+    fi
+    if out=$(stat -f %z -- "$file" 2>/dev/null) && [[ "$out" =~ ^[0-9]+$ ]]; then
+        printf '%s\n' "$out"
+        return 0
+    fi
+    if [[ -f "$file" ]]; then
+        out=$(wc -c < "$file" 2>/dev/null | tr -d '[:space:]') || out=""
+        if [[ "$out" =~ ^[0-9]+$ ]]; then
+            printf '%s\n' "$out"
+            return 0
+        fi
+    fi
+    return 1
+}
+
+# Capability-based file mtime in Unix epoch seconds (GNU, uutils, and BSD stat)
+# Tests actual stat flags and numeric output rather than --version brand strings.
+# Usage: get_file_mtime_epoch /path/to/path
+get_file_mtime_epoch() {
+    local path="${1:-}"
+    [[ -n "$path" && -e "$path" ]] || return 1
+    local out=""
+    if out=$(stat -c %Y -- "$path" 2>/dev/null) && [[ "$out" =~ ^[0-9]+$ ]]; then
+        printf '%s\n' "$out"
+        return 0
+    fi
+    if out=$(stat -f %m -- "$path" 2>/dev/null) && [[ "$out" =~ ^[0-9]+$ ]]; then
+        printf '%s\n' "$out"
+        return 0
+    fi
+    if command -v python3 >/dev/null 2>&1; then
+        if out=$(python3 -c 'import os,sys; print(int(os.stat(sys.argv[1]).st_mtime))' "$path" 2>/dev/null) && [[ "$out" =~ ^[0-9]+$ ]]; then
+            printf '%s\n' "$out"
+            return 0
+        fi
+    fi
+    if command -v perl >/dev/null 2>&1; then
+        if out=$(perl -e 'my @s = stat($ARGV[0]); print $s[9] if @s' "$path" 2>/dev/null) && [[ "$out" =~ ^[0-9]+$ ]]; then
+            printf '%s\n' "$out"
+            return 0
+        fi
+    fi
+    return 1
+}
+
 # Get file size in MB (for display/validation)
 # Usage: get_file_size_mb /path/to/file
 # Outputs: size in MB (one decimal place)
@@ -413,8 +580,12 @@ get_file_size_mb() {
     [[ -z "$file" || ! -f "$file" ]] && { echo "0"; return; }
 
     local size_bytes
-    # Try GNU stat first, fall back to BSD stat
-    size_bytes=$(stat -c%s "$file" 2>/dev/null || stat -f%z "$file" 2>/dev/null || echo 0)
+    if declare -f get_file_size_bytes &>/dev/null; then
+        size_bytes=$(get_file_size_bytes "$file" 2>/dev/null || echo 0)
+    else
+        size_bytes=$(stat -c %s -- "$file" 2>/dev/null || stat -f %z -- "$file" 2>/dev/null || wc -c < "$file" 2>/dev/null | tr -d '[:space:]' || echo 0)
+    fi
+    [[ "$size_bytes" =~ ^[0-9]+$ ]] || size_bytes=0
 
     # Use awk for portability (bc may not be available)
     awk "BEGIN { printf \"%.1f\", $size_bytes / 1048576 }"
@@ -478,15 +649,22 @@ is_file_too_large() {
     [[ -z "$file" || ! -f "$file" ]] && return 1
 
     local max_bytes=""
-    if agent_sweep_is_positive_int "$max_mb"; then
+    if [[ -n "${2:-}" ]] && agent_sweep_is_positive_int "$max_mb"; then
         max_bytes=$((max_mb * 1024 * 1024))
     elif agent_sweep_is_positive_int "${AGENT_SWEEP_MAX_FILE_SIZE:-0}"; then
         max_bytes="$AGENT_SWEEP_MAX_FILE_SIZE"
+    elif agent_sweep_is_positive_int "$max_mb"; then
+        max_bytes=$((max_mb * 1024 * 1024))
     else
         return 1
     fi
     local size_bytes
-    size_bytes=$(stat -c%s "$file" 2>/dev/null || stat -f%z "$file" 2>/dev/null || echo 0)
+    if declare -f get_file_size_bytes &>/dev/null; then
+        size_bytes=$(get_file_size_bytes "$file" 2>/dev/null || echo 0)
+    else
+        size_bytes=$(stat -c %s -- "$file" 2>/dev/null || stat -f %z -- "$file" 2>/dev/null || wc -c < "$file" 2>/dev/null | tr -d '[:space:]' || echo 0)
+    fi
+    [[ "$size_bytes" =~ ^[0-9]+$ ]] || size_bytes=0
     [[ "$size_bytes" -gt "$max_bytes" ]]
 }
 
@@ -505,8 +683,9 @@ is_binary_file() {
         return 0
     fi
 
-    # Fallback: detect NUL bytes
-    if LC_ALL=C grep -q $'\x00' "$file" 2>/dev/null; then
+    # Bash cannot carry a NUL in a pattern. grep's binary-file detection
+    # distinguishes nonempty binary content from a permitted empty text file.
+    if [[ -s "$file" ]] && ! LC_ALL=C grep -Iq -e '' "$file"; then
         return 0
     fi
     return 1
@@ -525,7 +704,8 @@ is_binary_allowed() {
 
     local -a patterns=("${AGENT_SWEEP_ALLOW_BINARY_PATTERNS_DEFAULT[@]}")
     if [[ -n "${AGENT_SWEEP_ALLOW_BINARY_PATTERNS:-}" ]]; then
-        read -ra extra <<<"$AGENT_SWEEP_ALLOW_BINARY_PATTERNS"
+        local -a extra
+        run_with_input "$AGENT_SWEEP_ALLOW_BINARY_PATTERNS" read -ra extra
         patterns+=("${extra[@]}")
     fi
 
@@ -566,6 +746,26 @@ get_repo_name() {
     # Handle both /path/to/repo and owner/repo formats
     # Strip @branch suffix if present
     basename "${input%%@*}"
+}
+
+# Does a repository match a user's --repos/--include/--exclude PATTERN?
+# A pattern containing *, ? or [ is a glob that must match one of the given
+# names whole (pass the repo name, owner/repo, spec or path). Any other
+# pattern keeps the substring match these filters always used, against the
+# first name only, so plain filters select exactly what they did before.
+# Usage: repo_matches_filter PATTERN NAME [NAME...]
+repo_matches_filter() {
+    local pattern="$1" candidate
+    shift
+    [[ -z "$pattern" ]] && return 0
+    if [[ "$pattern" == *[*?[]* ]]; then
+        for candidate in "$@"; do
+            # shellcheck disable=SC2053  # the pattern is a glob on purpose
+            [[ -n "$candidate" && "$candidate" == $pattern ]] && return 0
+        done
+        return 1
+    fi
+    [[ "${1:-}" == *"$pattern"* ]]
 }
 
 #------------------------------------------------------------------------------
@@ -702,18 +902,20 @@ detect_package_managers() {
 #------------------------------------------------------------------------------
 
 # Detect the test command for a repository based on config files.
-# Usage: detect_test_command /path/to/repo
+# Usage: detect_test_command /path/to/repo [npm|cargo|go|composer]
 # Output: Test command string to stdout (empty if none detected)
 # Returns: 0 if test command found, 1 if none found
 detect_test_command() {
     local repo_path="${1:-}"
+    local requested_manager="${2:-}"
 
     if [[ -z "$repo_path" || ! -d "$repo_path" ]]; then
         return 1
     fi
+    case "$requested_manager" in ''|npm|cargo|go|composer) ;; *) return 1 ;; esac
 
     # 1. Check package.json scripts.test (npm/node projects)
-    if [[ -f "$repo_path/package.json" ]]; then
+    if [[ ( -z "$requested_manager" || "$requested_manager" == npm ) && -f "$repo_path/package.json" ]]; then
         local test_script
         test_script=$(jq -r '.scripts.test // empty' "$repo_path/package.json" 2>/dev/null)
         if [[ -n "$test_script" && "$test_script" != "null" ]]; then
@@ -735,13 +937,15 @@ detect_test_command() {
     fi
 
     # 2. Cargo (Rust)
-    if [[ -f "$repo_path/Cargo.toml" ]]; then
-        echo "cargo test"
+    if [[ ( -z "$requested_manager" || "$requested_manager" == cargo ) && -f "$repo_path/Cargo.toml" ]]; then
+        # Match dependency discovery across members, including workspaces
+        # whose default-members would otherwise omit the updated crate.
+        echo "cargo test --workspace"
         return 0
     fi
 
     # 3. Go modules
-    if [[ -f "$repo_path/go.mod" ]]; then
+    if [[ ( -z "$requested_manager" || "$requested_manager" == go ) && -f "$repo_path/go.mod" ]]; then
         # Check if there are test files
         if find "$repo_path" -maxdepth 3 -name "*_test.go" -type f 2>/dev/null | head -1 | grep -q .; then
             echo "go test ./..."
@@ -750,7 +954,7 @@ detect_test_command() {
     fi
 
     # 4. Python - pytest
-    if [[ -f "$repo_path/pytest.ini" || -f "$repo_path/conftest.py" || -f "$repo_path/pyproject.toml" ]]; then
+    if [[ -z "$requested_manager" && ( -f "$repo_path/pytest.ini" || -f "$repo_path/conftest.py" || -f "$repo_path/pyproject.toml" ) ]]; then
         # Check for pytest in pyproject.toml
         if [[ -f "$repo_path/pyproject.toml" ]] && grep -q "pytest" "$repo_path/pyproject.toml" 2>/dev/null; then
             echo "pytest"
@@ -764,13 +968,18 @@ detect_test_command() {
     fi
 
     # Check for test directory with python tests
-    if [[ -d "$repo_path/tests" ]] && find "$repo_path/tests" -maxdepth 2 -name "test_*.py" -type f 2>/dev/null | head -1 | grep -q .; then
+    if [[ -z "$requested_manager" && -d "$repo_path/tests" ]] && find "$repo_path/tests" -maxdepth 2 -name "test_*.py" -type f 2>/dev/null | head -1 | grep -q .; then
+        echo "pytest"
+        return 0
+    fi
+    if [[ -z "$requested_manager" && ( -f "$repo_path/pyproject.toml" || -f "$repo_path/setup.py" ) ]] &&
+       [[ -d "$repo_path/tests" || -d "$repo_path/test" ]]; then
         echo "pytest"
         return 0
     fi
 
     # 5. Ruby - bundler/rake
-    if [[ -f "$repo_path/Gemfile" ]]; then
+    if [[ -z "$requested_manager" && -f "$repo_path/Gemfile" ]]; then
         if grep -q "rspec" "$repo_path/Gemfile" 2>/dev/null; then
             echo "bundle exec rspec"
             return 0
@@ -782,13 +991,13 @@ detect_test_command() {
     fi
 
     # 6. Maven (Java)
-    if [[ -f "$repo_path/pom.xml" ]]; then
+    if [[ -z "$requested_manager" && -f "$repo_path/pom.xml" ]]; then
         echo "mvn test"
         return 0
     fi
 
     # 7. Gradle (Java/Kotlin)
-    if [[ -f "$repo_path/build.gradle" || -f "$repo_path/build.gradle.kts" ]]; then
+    if [[ -z "$requested_manager" && ( -f "$repo_path/build.gradle" || -f "$repo_path/build.gradle.kts" ) ]]; then
         if [[ -f "$repo_path/gradlew" ]]; then
             echo "./gradlew test"
         else
@@ -797,16 +1006,14 @@ detect_test_command() {
         return 0
     fi
 
-    # 8. Makefile with test target (fallback)
-    if [[ -f "$repo_path/Makefile" ]]; then
-        if grep -qE "^test:" "$repo_path/Makefile" 2>/dev/null; then
-            echo "make test"
-            return 0
-        fi
+    # 8. Makefile fallback after language-specific runners
+    if [[ -z "$requested_manager" && -f "$repo_path/Makefile" ]] && grep -qE '^test[[:space:]]*:' "$repo_path/Makefile"; then
+        echo "make test"
+        return 0
     fi
 
     # 9. PHP Composer
-    if [[ -f "$repo_path/composer.json" ]]; then
+    if [[ ( -z "$requested_manager" || "$requested_manager" == composer ) && -f "$repo_path/composer.json" ]]; then
         local test_script
         test_script=$(jq -r '.scripts.test // empty' "$repo_path/composer.json" 2>/dev/null)
         if [[ -n "$test_script" && "$test_script" != "null" ]]; then
@@ -819,8 +1026,384 @@ detect_test_command() {
         fi
     fi
 
+    if [[ -z "$requested_manager" && -x "$repo_path/scripts/run_all_tests.sh" ]]; then
+        echo "./scripts/run_all_tests.sh"
+        return 0
+    fi
+
     # No test command detected
     return 1
+}
+
+# Select tests for each manager whose dependencies will be updated, rather
+# than letting an unrelated higher-priority manifest choose the only suite.
+# General detect_test_command precedence remains unchanged for other callers.
+detect_dep_update_test_command() {
+    local repo_path="$1" outdated_json="$2" managers manager test_cmd combined=""
+    if ! managers=$(printf '%s\n' "$outdated_json" | jq -ers '
+        if length == 1 then .[0] else error("Expected one dependency scan") end |
+        if type == "object" and .status == "ok" and .failed_managers == 0
+            and (.results | type == "array")
+            and all(.results[]; .status == "ok" and
+                (.manager == "npm" or .manager == "cargo" or .manager == "go" or .manager == "composer")
+                and (.outdated | type == "array"))
+        then [.results[] | select(.outdated | length > 0) | .manager] |
+            reduce .[] as $manager ([]; if index($manager) == null then . + [$manager] else . end) |
+            if length > 0 then .[] else error("No managers with planned updates") end
+        else error("Invalid dependency scan for test selection") end
+    '); then
+        return 1
+    fi
+    while IFS= read -r manager; do
+        test_cmd=$(detect_test_command "$repo_path" "$manager") || return "$?"
+        [[ "$test_cmd" =~ [^[:space:]] ]] || return 1
+        combined+="${combined:+ && }$test_cmd"
+    done < <(printf '%s\n' "$managers")
+    [[ -n "$combined" ]] || return 1
+    printf '%s\n' "$combined"
+}
+
+#------------------------------------------------------------------------------
+# DEPENDENCY UPDATE EVIDENCE
+# Independently read native manifest/lock state, never the agent's account of it.
+# Unsupported layouts remain explicit non-successes.
+#------------------------------------------------------------------------------
+
+_dep_update_evidence_error() {
+    jq -cn --arg manager "$1" --arg name "$2" --arg code "$3" --arg error "$4" \
+        '{status:"unverified",manager:$manager,name:$name,error_code:$code,error:$error}'
+    return 3
+}
+
+# A symlink, path traversal or pathspec is not a file this transaction owns.
+_dep_update_evidence_file() {
+    local repo="$1" relative="$2" original="$2" tracked="${3:-true}" component current="$1"
+    [[ -n "$relative" && "$relative" != /* && "$relative" != *$'\n'* && "$relative" != *$'\r'* ]] || return 1
+    while [[ -n "$relative" ]]; do
+        component="${relative%%/*}"
+        [[ -n "$component" && "$component" != . && "$component" != .. ]] || return 1
+        current+="/$component"
+        [[ ! -L "$current" ]] || return 1
+        if [[ "$relative" == */* ]]; then relative="${relative#*/}"; else relative=""; fi
+    done
+    [[ -f "$current" ]] || return 1
+    [[ "$tracked" == true ]] || return 0
+    git --literal-pathspecs -C "$repo" ls-files --error-unmatch -- "$original" >/dev/null 2>&1
+}
+
+# Usage: dep_update_snapshot <repo> <single dependency JSON>
+# Native readers inherit the session deadline. They must not rewrite files.
+dep_update_snapshot() {
+    local repo="$1" request="$2" manager name manifest_path lock_path state native manifest lock rc=0
+    local files hashes='{}' initial_hashes='{}' relative hash manifests='{}' member_path physical_repo
+    if ! manager=$(printf '%s\n' "$request" | jq -ers '
+        if length == 1 and (.[0] | type == "object" and
+            (.manager | type == "string") and (.name | type == "string" and length > 0 and (test("[[:cntrl:]]") | not)) and
+            (.latest | type == "string" and length > 0 and (test("[[:cntrl:]]") | not)))
+        then .[0].manager else error("Expected one dependency request") end'); then
+        _dep_update_evidence_error "" "" invalid_request "One named dependency and requested version are required"
+        return 3
+    fi
+    name=$(printf '%s\n' "$request" | jq -r '.name') || return 3
+    repo=$(cd "$repo" && pwd -P) || { _dep_update_evidence_error "$manager" "$name" invalid_repo "Dependency repository is unavailable"; return 3; }
+    case "$manager" in
+        npm) manifest_path=package.json; lock_path="package-lock.json" ;;
+        cargo) manifest_path=Cargo.toml; lock_path=Cargo.lock ;;
+        go) manifest_path=go.mod; lock_path=go.sum ;;
+        composer) manifest_path=composer.json; lock_path=composer.lock ;;
+        *) _dep_update_evidence_error "$manager" "$name" unsupported_update "No authoritative evidence adapter for this manager"; return 3 ;;
+    esac
+    if ! command -v "$manager" >/dev/null 2>&1; then
+        _dep_update_evidence_error "$manager" "$name" missing_tool "$manager is required to verify dependency resolution"
+        return 3
+    fi
+    for relative in "$manifest_path" "$lock_path"; do
+        if ! _dep_update_evidence_file "$repo" "$relative"; then
+            _dep_update_evidence_error "$manager" "$name" missing_lockfile "Regular tracked manifest and lockfile are required"
+            return 3
+        fi
+        hash=$(git -C "$repo" hash-object -- "$relative") || return 3
+        initial_hashes=$(jq -cn --argjson hashes "$initial_hashes" --arg path "$relative" --arg hash "$hash" '$hashes + {($path):$hash}') || return 3
+    done
+    files=$(jq -cn --arg manifest "$manifest_path" --arg lock "$lock_path" '[$manifest,$lock]') || return 3
+    case "$manager" in
+        npm)
+            if [[ -e "$repo/npm-shrinkwrap.json" || -L "$repo/npm-shrinkwrap.json" ||
+                  -e "$repo/yarn.lock" || -L "$repo/yarn.lock" || -e "$repo/pnpm-lock.yaml" || -L "$repo/pnpm-lock.yaml" ]]; then
+                _dep_update_evidence_error "$manager" "$name" unsupported_update "Alternate npm lockfiles need their own evidence adapter"
+                return 3
+            fi
+            manifest=$(jq -cse 'if length == 1 and (.[0] | type == "object") then .[0] else error("Invalid package.json") end' "$repo/package.json") || return 3
+            lock=$(jq -cse 'if length == 1 and (.[0] | type == "object") then .[0] else error("Invalid package lock") end' "$repo/package-lock.json") || return 3
+            native=$(cd "$repo" && npm ls --package-lock-only --depth=0 --json --ignore-scripts \
+                --include=dev --include=optional --include=peer --workspaces=false --global=false) || rc=$?
+            if [[ "$rc" -ne 0 ]] || ! native=$(printf '%s\n' "$native" | jq -cse '
+                if length == 1 and (.[0] | type == "object" and .error == null and ((.problems // []) | length == 0))
+                then .[0] else error("Invalid native npm resolution") end'); then
+                _dep_update_evidence_error "$manager" "$name" manager_validation_failed "npm rejected the locked direct dependency graph"
+                return 3
+            fi
+            if ! state=$(jq -cne --arg name "$name" --argjson m "$manifest" --argjson l "$lock" --argjson n "$native" '
+                def scopes: ["dependencies","devDependencies","optionalDependencies","peerDependencies"];
+                def declarations($x): reduce scopes[] as $s ({}; .[$s] = ($x[$s] // {}));
+                if ($name | test("^(?:@[A-Za-z0-9._-]+/)?[A-Za-z0-9_-][A-Za-z0-9._-]*$")) and
+                    $m.workspaces == null and ($l.lockfileVersion == 2 or $l.lockfileVersion == 3) and
+                    ($l.packages | type) == "object" and ($l.packages[""] | type) == "object" and
+                    declarations($m) == declarations($l.packages[""])
+                then . else error("Unsupported npm manifest or lockfile scope") end |
+                declarations($m) as $decl |
+                [$decl | to_entries[] | select(.value | has($name)) | {key:.key,value:.value[$name]}] | from_entries as $requirements |
+                if ($requirements | length) == 0 or any($requirements[]; type != "string" or startswith("npm:"))
+                then error("Target is not an unambiguous declared package") else . end |
+                ([$decl[] | keys[]] | unique) as $names |
+                (reduce $names[] as $key ({};
+                    $l.packages["node_modules/" + $key] as $p |
+                    if ($p | type) != "object" or ($p.version | type) != "string" or $p.link == true or
+                        ($p.name != null and $p.name != $key) or
+                        any($decl[] | to_entries[] | select(.key == $key); (.value | type) != "string" or (.value | startswith("npm:")))
+                    then error("Ambiguous direct lock entry") else .[$key] = $p end)) as $versions |
+                if $n.dependencies[$name].version != $versions[$name].version or $n.dependencies[$name].invalid != null
+                then error("Native target differs from lock") else . end |
+                {actual_version:$versions[$name].version,dependency_key:$name,target_requirements:$requirements,
+                 stable_manifest:{manifest:(reduce scopes[] as $s ($m; del(.[$s][$name]))),
+                                  root:(reduce scopes[] as $s ($l.packages[""]; del(.[$s][$name])))},
+                 direct_versions:$versions,lock_metadata:($l | del(.packages,.dependencies)),
+                 target_source:{name:($versions[$name].name // $name)},resolution:$l.packages}'); then
+                _dep_update_evidence_error "$manager" "$name" unsupported_update "Cannot verify a single root npm dependency against this manifest and lockfile"
+                return 3
+            fi
+            ;;
+        composer)
+            manifest=$(jq -cse 'if length == 1 and (.[0] | type == "object") then .[0] else error("Invalid Composer manifest") end' "$repo/composer.json") || return 3
+            lock=$(jq -cse 'if length == 1 and (.[0] | type == "object") then .[0] else error("Invalid Composer lock") end' "$repo/composer.lock") || return 3
+            if ! (cd "$repo" && COMPOSER=composer.json COMPOSER_DISABLE_NETWORK=1 composer --no-interaction --no-plugins --no-scripts \
+                    validate --no-check-publish --check-lock) >/dev/null; then
+                _dep_update_evidence_error "$manager" "$name" manager_validation_failed "Composer rejected the manifest and lockfile"
+                return 3
+            fi
+            if ! state=$(jq -cne --arg name "$name" --argjson m "$manifest" --argjson l "$lock" '
+                def scopes: ["require","require-dev"];
+                if ($name | test("^[a-z0-9][a-z0-9_.-]*/[a-z0-9][a-z0-9_.-]*$")) and
+                    ($m.config["vendor-dir"] // "vendor") == "vendor" and
+                    ($m.config["bin-dir"] // "vendor/bin") == "vendor/bin" and
+                    ($l.packages | type) == "array" and (($l["packages-dev"] // []) | type) == "array"
+                then . else error("Unsupported Composer scope") end |
+                [scopes[] as $s | select(($m[$s] // {}) | has($name)) | {key:$s,value:$m[$s][$name]}] | from_entries as $requirements |
+                if ($requirements | length) == 0 or any($requirements[]; type != "string") then error("Not a direct package") else . end |
+                ($l.packages + ($l["packages-dev"] // [])) as $packages |
+                ([scopes[] as $s | ($m[$s] // {}) | keys[] | select(contains("/"))] | unique) as $names |
+                (reduce $names[] as $key ({};
+                    [$packages[] | select(.name == $key)] as $p |
+                    if ($p | length) != 1 or ($p[0].version | type) != "string" then error("Ambiguous locked package")
+                    else .[$key] = $p[0] end)) as $versions |
+                {actual_version:$versions[$name].version,dependency_key:$name,target_requirements:$requirements,
+                 stable_manifest:(reduce scopes[] as $s ($m; del(.[$s][$name]))),direct_versions:$versions,
+                 lock_metadata:($l | del(.packages,.["packages-dev"],.["content-hash"])),
+                 target_source:($versions[$name] | {name,type,source_type:.source.type,source_url:.source.url,dist_type:.dist.type}),resolution:$packages}'); then
+                _dep_update_evidence_error "$manager" "$name" unsupported_update "Cannot verify a direct Composer package in the standard vendor layout"
+                return 3
+            fi
+            ;;
+        cargo)
+            # Hash every tracked workspace manifest before invoking the reader.
+            while IFS= read -r -d '' relative; do
+                _dep_update_evidence_file "$repo" "$relative" || return 3
+                hash=$(git -C "$repo" hash-object -- "$relative") || return 3
+                manifests=$(jq -cn --argjson hashes "$manifests" --arg path "$relative" --arg hash "$hash" '$hashes + {($path):$hash}') || return 3
+            done < <(git -C "$repo" ls-files -z -- Cargo.toml '*/Cargo.toml')
+            native=$(cd "$repo" && cargo metadata --format-version=1 --locked --offline) || rc=$?
+            if [[ "$rc" -ne 0 ]] || ! native=$(printf '%s\n' "$native" | jq -cse '
+                if length == 1 and (.[0] | .version == 1 and (.packages | type == "array") and (.workspace_members | type == "array") and
+                    (.resolve.nodes | type == "array")) then .[0] else error("Invalid Cargo metadata") end'); then
+                _dep_update_evidence_error "$manager" "$name" manager_validation_failed "Cargo could not read the locked offline resolution"
+                return 3
+            fi
+            physical_repo=$(printf '%s\n' "$native" | jq -er '.workspace_root') || return 3
+            physical_repo=$(cd "$physical_repo" && pwd -P) || return 3
+            if [[ "$physical_repo" != "$repo" ]]; then
+                _dep_update_evidence_error "$manager" "$name" unsupported_update "Cargo workspace root must be the owned repository root"
+                return 3
+            fi
+            if ! state=$(jq -cne --argjson n "$native" --argjson request "$request" '
+                def kind($k): if $k == null or $k == "Normal" then null elif $k == "Development" then "dev" elif $k == "Build" then "build" else error("Unsupported dependency kind") end;
+                [$n.packages[] | select(.id as $id | $n.workspace_members | index($id) != null)] as $members |
+                [$members[] as $member | $member.dependencies[] as $dep |
+                    [$n.resolve.nodes[] | select(.id == $member.id) | .deps[] |
+                        select(.name == (($dep.rename // $dep.name) | gsub("-";"_"))) |
+                        select(any(.dep_kinds[]; .kind == $dep.kind and .target == $dep.target)) | .pkg] as $ids |
+                    [$n.packages[] | select(.id as $id | $ids | index($id) != null)] as $resolved |
+                    {key:([$member.name,$dep.name,($dep.kind // "normal"),($dep.target // "")] | tojson),
+                     member:$member.name,dependency:$dep,resolved:$resolved}] as $edges |
+                [$edges[] | select(.member == $request.crate_name and .dependency.name == $request.name and
+                    .dependency.kind == kind($request.kind) and .dependency.target == $request.platform)] as $target |
+                if ($target | length) != 1 or ($target[0].resolved | length) != 1 or
+                    ($target[0].dependency.source | type) != "string" or ($target[0].dependency.source | startswith("registry+") | not) or
+                    $target[0].resolved[0].name != $request.name or ($target[0].resolved[0].version | type) != "string"
+                then error("Target must identify one direct registry edge") else . end |
+                {actual_version:$target[0].resolved[0].version,dependency_key:$target[0].key,
+                 target_requirements:{cargo:$target[0].dependency.req},
+                 direct_versions:(reduce $edges[] as $edge ({}; .[$edge.key] = {requirement:$edge.dependency,resolved:[$edge.resolved[] | {name,version,source}]})),
+                 lock_metadata:{workspace_members:[$members[].name]},target_source:$target[0].dependency.source,
+                 resolution:{packages:[$n.packages[] | {name,version,source}],resolve:$n.resolve}}'); then
+                _dep_update_evidence_error "$manager" "$name" unsupported_update "Cargo request must identify one member, kind and platform dependency"
+                return 3
+            fi
+            while IFS= read -r member_path; do
+                [[ "$member_path" == "$repo/"* ]] || { _dep_update_evidence_error "$manager" "$name" unsupported_update "Cargo member manifest is outside this repository"; return 3; }
+                relative="${member_path#"$repo/"}"
+                _dep_update_evidence_file "$repo" "$relative" || return 3
+                hash=$(git -C "$repo" hash-object -- "$relative") || return 3
+                if ! printf '%s\n' "$manifests" | jq -e --arg path "$relative" --arg hash "$hash" '.[$path] == $hash' >/dev/null; then
+                    _dep_update_evidence_error "$manager" "$name" validation_mutated_files "Cargo validation changed or selected an untracked member manifest"
+                    return 3
+                fi
+            done < <(printf '%s\n' "$native" | jq -r '. as $n | .packages[] | select(.id as $id | $n.workspace_members | index($id) != null) | .manifest_path')
+            state=$(jq -cn --argjson state "$state" --argjson manifests "$manifests" '$state + {stable_manifest:$manifests}') || return 3
+            # Native metadata is not a lossless TOML rewrite validator.
+            files='["Cargo.lock"]'
+            ;;
+        go)
+            local modules sums
+            if ! dep_update_go_workspace_safe "$repo"; then
+                _dep_update_evidence_error "$manager" "$name" unsupported_update "Go workspace updates require a workspace-aware evidence adapter"
+                return 3
+            fi
+            manifest=$(cd "$repo" && GOWORK=off GOTOOLCHAIN=local GOFLAGS='' go mod edit -json) || rc=$?
+            native=$(cd "$repo" && GOWORK=off GOTOOLCHAIN=local GOPROXY=off GOFLAGS='' go list -mod=readonly -m -json all) || rc=$?
+            if [[ "$rc" -ne 0 ]] ||
+               ! manifest=$(printf '%s\n' "$manifest" | jq -cse 'if length == 1 and (.[0] | type == "object" and (.Require | type == "array")) then .[0] else error("Invalid go.mod") end') ||
+               ! modules=$(printf '%s\n' "$native" | jq -cse 'if length > 0 and all(.[]; type == "object" and .Error == null and (.Path | type == "string")) then . else error("Invalid Go graph") end') ||
+               ! sums=$(jq -Rse 'split("\n") | map(select(length > 0) |
+                    if test("^[^[:space:]]+ v[^[:space:]]+ h1:[A-Za-z0-9+/]{43}=$")
+                    then capture("^(?<path>[^[:space:]]+) (?<version>v[^[:space:]]+) (?<sum>h1:[A-Za-z0-9+/]{43}=)$")
+                    else error("Invalid go.sum entry") end)' "$repo/go.sum"); then
+                _dep_update_evidence_error "$manager" "$name" manager_validation_failed "Go could not read the readonly module graph and checksums"
+                return 3
+            fi
+            if ! state=$(jq -cne --arg name "$name" --argjson m "$manifest" --argjson modules "$modules" --argjson sums "$sums" '
+                [$m.Require[] | select(.Path == $name and .Indirect != true)] as $requirements |
+                [$modules[] | select(.Path == $name and .Main != true and .Replace == null)] as $target |
+                if ($requirements | length) != 1 or ($target | length) != 1 or
+                    any(($m.Replace // [])[]; .Old.Path == $name) or ($target[0].Version | type) != "string"
+                then error("Only direct modules without replacements are verified") else . end |
+                $target[0].Version as $version |
+                [$sums[] | select(.path == $name and .version == $version)] as $archive |
+                [$sums[] | select(.path == $name and .version == ($version + "/go.mod"))] as $modsum |
+                if ($archive | length) != 1 or ($modsum | length) != 1 then error("Missing target checksums") else . end |
+                (reduce ($m.Require[] | select(.Indirect != true) | .Path) as $key ({};
+                    [$modules[] | select(.Path == $key and .Main != true)] as $r |
+                    if ($r | length) != 1 or ($r[0].Version | type) != "string" then error("Missing direct resolution")
+                    else .[$key] = {version:$r[0].Version,replace:$r[0].Replace} end)) as $versions |
+                {actual_version:$version,dependency_key:$name,target_requirements:{go:$requirements[0].Version},
+                 stable_manifest:($m | .Require = [.Require[] | select(.Indirect != true) | if .Path == $name then del(.Version) else . end]),
+                 direct_versions:$versions,lock_metadata:null,target_source:{path:$name},resolution:{modules:$modules,sums:$sums}}'); then
+                _dep_update_evidence_error "$manager" "$name" unsupported_update "Go target must be a direct unreplaced module with locked checksums"
+                return 3
+            fi
+            ;;
+    esac
+    for relative in "$manifest_path" "$lock_path"; do
+        _dep_update_evidence_file "$repo" "$relative" || return 3
+        hash=$(git -C "$repo" hash-object -- "$relative") || return 3
+        if ! printf '%s\n' "$initial_hashes" | jq -e --arg path "$relative" --arg hash "$hash" '.[$path] == $hash' >/dev/null; then
+            _dep_update_evidence_error "$manager" "$name" validation_mutated_files "Native dependency inspection changed the manifest or lockfile"
+            return 3
+        fi
+        hashes=$(jq -cn --argjson hashes "$hashes" --arg path "$relative" --arg hash "$hash" '$hashes + {($path):$hash}') || return 3
+    done
+    jq -cn --argjson state "$state" --arg manager "$manager" --arg name "$name" --arg manifest "$manifest_path" --arg lock "$lock_path" \
+        --argjson files "$files" --argjson hashes "$hashes" \
+        '$state + {status:"success",manager:$manager,name:$name,manifest_path:$manifest,lockfile_path:$lock,files:$files,file_hashes:$hashes}'
+}
+
+dep_update_verify() {
+    local before="$1" after="$2" request="$3" result
+    result=$(jq -cne --argjson before "$before" --argjson after "$after" --argjson dep "$request" '
+        def normalized($x): if $dep.manager == "composer" then ($x | ltrimstr("v")) else $x end;
+        def valid($x): $x.status == "success" and ($x.file_hashes | type) == "object" and
+            ($x.manifest_path | type) == "string" and ($x.lockfile_path | type) == "string" and
+            ($x.file_hashes[$x.manifest_path] | type) == "string" and ($x.file_hashes[$x.lockfile_path] | type) == "string" and
+            ($x.files | type) == "array" and ($x.direct_versions | type) == "object" and
+            ($x.target_requirements | type) == "object" and ($x.dependency_key | type) == "string";
+        def result($status;$code;$error): {status:$status,error_code:$code,error:$error,manager:$dep.manager,name:$dep.name,
+            before_version:$before.actual_version,actual_version:$after.actual_version,requested_version:$dep.latest};
+        if (valid($before) | not) or (valid($after) | not) or $before.manager != $dep.manager or $after.manager != $dep.manager or
+            $before.name != $dep.name or $after.name != $dep.name or ($before.actual_version | type) != "string" or
+            ($after.actual_version | type) != "string" or ($dep.latest | type) != "string" or
+            $before.dependency_key != $after.dependency_key or $before.files != $after.files
+        then result("unverified";"invalid_snapshot";"Snapshots must describe the same dependency and supported scope")
+        elif $before.stable_manifest != $after.stable_manifest or ($before.target_requirements | keys) != ($after.target_requirements | keys) or
+            $before.lock_metadata != $after.lock_metadata or $before.target_source != $after.target_source or
+            ($before.direct_versions | del(.[$before.dependency_key])) != ($after.direct_versions | del(.[$after.dependency_key]))
+        then result("failed";"unexpected_dependency_change";"Another direct dependency, manifest setting or identity changed")
+        elif normalized($after.actual_version) != normalized($dep.latest)
+        then result("failed";"requested_version_not_reached";"The lockfile did not resolve the target to its requested version")
+        elif normalized($before.actual_version) == normalized($after.actual_version)
+        then if $before.file_hashes == $after.file_hashes then result("skipped";"already_current";"The baseline already contains the requested version")
+             else result("failed";"no_version_change";"File changes did not advance the requested dependency") end
+        elif $before.file_hashes[$before.lockfile_path] == $after.file_hashes[$after.lockfile_path]
+        then result("failed";"lockfile_unchanged";"The requested version changed without a changed lockfile")
+        else result("success";null;null) + {manifest_changed:($before.file_hashes[$before.manifest_path] != $after.file_hashes[$after.manifest_path]),
+            lockfile_changed:true,before_files:$before.file_hashes,after_files:$after.file_hashes,
+            requirements_before:$before.target_requirements,requirements_after:$after.target_requirements,
+            resolution_before:$before.resolution,resolution_after:$after.resolution} end
+    ') || { _dep_update_evidence_error "" "" invalid_snapshot "Dependency snapshots must be single well-formed JSON objects"; return 3; }
+    printf '%s\n' "$result"
+    printf '%s\n' "$result" | jq -e '.status == "success"' >/dev/null
+}
+
+# npm ls can trust a forged lock version even after installing an older tarball.
+# Verify the package metadata physically materialized before and after tests.
+dep_update_verify_installed() {
+    local repo="$1" request="$2" snapshot="$3" manager name expected native='' rc=0
+    manager=$(printf '%s\n' "$request" | jq -er '.manager') || return 3
+    name=$(printf '%s\n' "$request" | jq -er '.name') || return 3
+    if ! expected=$(printf '%s\n' "$snapshot" | jq -ers --arg manager "$manager" --arg name "$name" '
+        if length == 1 and (.[0] | .status == "success" and .manager == $manager and .name == $name and
+            (.actual_version | type == "string" and length > 0)) then .[0].actual_version else error("Invalid snapshot") end'); then
+        _dep_update_evidence_error "$manager" "$name" invalid_snapshot "An authoritative snapshot is required before installation verification"
+        return 3
+    fi
+    case "$manager" in
+        npm)
+            if ! _dep_update_evidence_file "$repo" "node_modules/$name/package.json" false ||
+               ! jq -se --arg name "$name" --arg expected "$expected" 'length == 1 and (.[0] | .name == $name and .version == $expected)' \
+                    "$repo/node_modules/$name/package.json" >/dev/null; then
+                _dep_update_evidence_error "$manager" "$name" installed_version_mismatch "The installed npm package does not contain the locked name and version"
+                return 3
+            fi
+            native=$(cd "$repo" && npm ls --depth=0 --json --ignore-scripts --include=dev --include=optional --include=peer --workspaces=false --global=false) || rc=$?
+            if [[ "$rc" -ne 0 ]] || ! printf '%s\n' "$native" | jq -se --arg name "$name" --arg expected "$expected" '
+                length == 1 and (.[0] | .error == null and ((.problems // []) | length == 0) and
+                    .dependencies[$name].version == $expected and .dependencies[$name].invalid == null)' >/dev/null; then
+                _dep_update_evidence_error "$manager" "$name" installed_validation_failed "npm rejected the installed direct dependency tree"
+                return 3
+            fi
+            ;;
+        composer)
+            if ! _dep_update_evidence_file "$repo" vendor/composer/installed.json false ||
+               ! _dep_update_evidence_file "$repo" "vendor/$name/composer.json" false ||
+               ! jq -se --arg name "$name" --arg expected "$expected" 'length == 1 and (.[0] | .name == $name and
+                    (.version == null or (.version | ltrimstr("v")) == ($expected | ltrimstr("v"))))' "$repo/vendor/$name/composer.json" >/dev/null ||
+               ! jq -se --arg name "$name" --arg expected "$expected" 'length == 1 and (.[0] | (if type == "array" then . else .packages end) |
+                    map(select(.name == $name)) | length == 1 and (.[0].version | ltrimstr("v")) == ($expected | ltrimstr("v")))' "$repo/vendor/composer/installed.json" >/dev/null; then
+                _dep_update_evidence_error "$manager" "$name" installed_version_mismatch "The installed Composer package does not match its locked name and version"
+                return 3
+            fi
+            ;;
+        cargo|go)
+            local after
+            after=$(dep_update_snapshot "$repo" "$request") || return "$?"
+            if ! printf '%s\n' "$after" | jq -e --argjson snapshot "$snapshot" \
+                '.status == "success" and .actual_version == $snapshot.actual_version and .file_hashes == $snapshot.file_hashes' >/dev/null; then
+                _dep_update_evidence_error "$manager" "$name" installed_validation_failed "The native installed resolution differs from the candidate"
+                return 3
+            fi
+            ;;
+        *) _dep_update_evidence_error "$manager" "$name" unsupported_update "No installed dependency evidence adapter for this manager"; return 3 ;;
+    esac
+    jq -cn --arg manager "$manager" --arg name "$name" --arg version "$expected" \
+        '{status:"success",manager:$manager,name:$name,actual_version:$version,installed:true}'
 }
 
 #------------------------------------------------------------------------------
@@ -831,61 +1414,98 @@ detect_test_command() {
 # Check for outdated dependencies in a repository.
 # Usage: check_outdated_deps <repo_path> [manager]
 # Output: JSON to stdout with outdated dependencies
-# Returns: 0 if any outdated deps found, 1 if all current or error
+# Returns: 0 if outdated deps found, 1 if all checked managers are current,
+#          3 if any manager could not be checked (including partial scans)
 # If manager is omitted, checks all detected managers
 check_outdated_deps() {
     local repo_path="${1:-}"
     local specific_manager="${2:-}"
 
+    if ! command -v jq &>/dev/null; then
+        _dep_scan_error "" missing_tool "Dependency scanning requires jq"
+        return 3
+    fi
     if [[ -z "$repo_path" || ! -d "$repo_path" ]]; then
-        echo '{"error":"Invalid or missing repo path","outdated":[]}'
-        return 1
+        _dep_scan_error "" invalid_repo "Invalid or missing repo path"
+        return 3
     fi
 
     # Get detected managers if not specified
     local -a managers=()
+    local managers_json
     if [[ -n "$specific_manager" ]]; then
         managers=("$specific_manager")
+        managers_json=$(jq -cn --arg manager "$specific_manager" '[$manager]') || return 3
     else
-        local detected
-        detected=$(detect_package_managers "$repo_path")
-        if [[ -n "$detected" ]]; then
-            readarray -t managers < <(echo "$detected" | jq -r '.managers[]' 2>/dev/null)
+        local detected detected_rc=0 manager_names
+        detected=$(detect_package_managers "$repo_path") || detected_rc=$?
+        if [[ "$detected_rc" -gt 1 ]] || ! managers_json=$(printf '%s\n' "$detected" | jq -cse '
+            if length == 1 then .[0] else error("Expected one detection result") end |
+            if type == "object" and .error == null and (.managers | type == "array")
+                and all(.managers[]; type == "string" and length > 0)
+            then .managers else error("Invalid manager detection result") end
+        '); then
+            _dep_scan_error "" detection_failed "Could not detect package managers"
+            return 3
         fi
+        manager_names=$(printf '%s\n' "$managers_json" | jq -r '.[]') || return 3
+        local manager
+        while IFS= read -r manager; do
+            [[ -n "$manager" ]] && managers+=("$manager")
+        done < <(printf '%s\n' "$manager_names")
     fi
 
     if [[ ${#managers[@]} -eq 0 ]]; then
-        echo '{"managers":[],"outdated":[],"error":"No package managers detected"}'
+        echo '{"status":"ok","managers":[],"results":[],"total_outdated":0,"failed_managers":0}'
         return 1
     fi
 
     local -a all_results=()
     local total_outdated=0
+    local failed_managers=0 manager result result_rc count
 
     for manager in "${managers[@]}"; do
-        local result
-        result=$(_check_outdated_for_manager "$repo_path" "$manager")
-        if [[ -n "$result" ]]; then
-            all_results+=("$result")
-            local count
-            count=$(echo "$result" | jq '.outdated | length' 2>/dev/null || echo 0)
+        result_rc=0
+        result=$(_check_outdated_for_manager "$repo_path" "$manager") || result_rc=$?
+        if ! printf '%s\n' "$result" | jq -se --arg manager "$manager" --argjson rc "$result_rc" '
+            length == 1 and (.[0] | type == "object" and .manager == $manager
+                and (.outdated | type == "array") and
+                (if $rc == 0 then .status == "ok" and .error == null
+                 else .status == "error" and (.error | type == "string" and length > 0) end))
+        ' >/dev/null; then
+            result=$(_dep_scan_error "$manager" invalid_result "Invalid dependency scanner result")
+            result_rc=3
+        fi
+        all_results+=("$result")
+        if [[ "$result_rc" -ne 0 ]]; then
+            ((failed_managers+=1))
+        else
+            count=$(printf '%s\n' "$result" | jq '.outdated | length') || return 3
             total_outdated=$((total_outdated + count))
         fi
     done
 
-    # Combine results
-    if [[ ${#all_results[@]} -eq 0 ]]; then
-        echo '{"managers":[],"outdated":[]}'
-        return 1
-    fi
+    printf '%s\n' "${all_results[@]}" | jq -cs \
+        --argjson managers "$managers_json" --argjson total "$total_outdated" \
+        --argjson failed "$failed_managers" \
+        '{status:(if $failed > 0 then "error" else "ok" end), managers:$managers,
+          results:., total_outdated:$total, failed_managers:$failed}' || return 3
 
-    # Build combined JSON
-    printf '{"managers":%s,"results":[%s],"total_outdated":%d}\n' \
-        "$(printf '%s\n' "${managers[@]}" | jq -R . | jq -s .)" \
-        "$(IFS=,; echo "${all_results[*]}")" \
-        "$total_outdated"
-
+    [[ "$failed_managers" -eq 0 ]] || return 3
     [[ $total_outdated -gt 0 ]]
+}
+
+# Emit a typed failure, never an empty successful dependency set.
+_dep_scan_error() {
+    local manager="$1" code="$2" message="$3"
+    log_error "Dependency scan${manager:+ ($manager)}: $message"
+    if command -v jq &>/dev/null; then
+        jq -cn --arg manager "$manager" --arg code "$code" --arg error "$message" \
+            '{manager:$manager,status:"error",error_code:$code,error:$error,outdated:[]}'
+    else
+        printf '%s\n' '{"status":"error","error_code":"missing_tool","error":"Dependency scanning requires jq","outdated":[]}'
+    fi
+    return 3
 }
 
 # Internal function to check outdated deps for a specific manager.
@@ -893,120 +1513,129 @@ check_outdated_deps() {
 _check_outdated_for_manager() {
     local repo_path="$1"
     local manager="$2"
-    local output=""
+    local output="" command_rc=0 tool="" json_array="" filter=""
+    local -a scan_command=()
+
+    if ! command -v jq &>/dev/null; then
+        _dep_scan_error "$manager" missing_tool "Dependency scanning requires jq"
+        return 3
+    fi
+    if [[ ! -d "$repo_path" ]]; then
+        _dep_scan_error "$manager" invalid_repo "Invalid or missing repo path"
+        return 3
+    fi
 
     case "$manager" in
-        npm|yarn|pnpm)
-            # npm outdated --json returns non-zero if outdated packages exist
-            output=$(cd "$repo_path" && npm outdated --json 2>/dev/null || true)
-            if [[ -n "$output" && "$output" != "{}" ]]; then
-                # Parse npm outdated JSON format: {"pkg": {"current": "x", "wanted": "y", "latest": "z"}}
-                local json_array
-                json_array=$(echo "$output" | jq -r 'to_entries | map({name: .key, current: .value.current, wanted: .value.wanted, latest: .value.latest, type: .value.type})' 2>/dev/null || echo "[]")
-                printf '{"manager":"%s","outdated":%s}\n' "$manager" "$json_array"
-                return
+        npm)
+            # Detection may choose package.json before a different manager's
+            # lockfile. npm's result cannot establish that project's currency.
+            if [[ -e "$repo_path/yarn.lock" || -L "$repo_path/yarn.lock" ||
+                  -e "$repo_path/pnpm-lock.yaml" || -L "$repo_path/pnpm-lock.yaml" ]]; then
+                _dep_scan_error "$manager" unsupported_scan "A Yarn or pnpm lockfile requires its own dependency scanner"
+                return 3
             fi
-            printf '{"manager":"%s","outdated":[]}\n' "$manager"
+            tool=npm
+            scan_command=(npm outdated --json)
+            # Workspace duplicates may be arrays; an uninstalled package may
+            # omit current. Neither should silently disappear from the scan.
+            filter='one | if type != "object" then error("Invalid npm result") else
+                [to_entries[] | .key as $name | .value |
+                 (if type == "array" then
+                    if length > 0 then .[] else error("Empty npm workspace result") end
+                  else . end) |
+                 if type == "object" and (.latest | nonempty_string)
+                    and (.wanted | nonempty_string)
+                    and (.current == null or (.current | nonempty_string))
+                 then {name:$name,current:(.current // "MISSING"),wanted,latest,type}
+                 else error("Invalid npm dependency") end] end'
             ;;
-
         pip|pipenv)
-            output=$(cd "$repo_path" && pip list --outdated --format=json 2>/dev/null || true)
-            if [[ -n "$output" && "$output" != "[]" ]]; then
-                # pip returns: [{"name": "pkg", "version": "current", "latest_version": "latest"}]
-                local json_array
-                json_array=$(echo "$output" | jq 'map({name: .name, current: .version, latest: .latest_version, type: .latest_filetype})' 2>/dev/null || echo "[]")
-                printf '{"manager":"%s","outdated":%s}\n' "$manager" "$json_array"
-                return
-            fi
-            printf '{"manager":"%s","outdated":[]}\n' "$manager"
+            # pip list describes the invoking environment, not this manifest,
+            # and can return []/0 after failing to obtain registry candidates.
+            _dep_scan_error "$manager" unsupported_scan "Project-aware Python dependency discovery is not implemented"
+            return 3
             ;;
-
         cargo)
-            # cargo-outdated is an optional tool
-            if ! command -v cargo-outdated &>/dev/null && ! cargo outdated --version &>/dev/null 2>&1; then
-                printf '{"manager":"%s","outdated":[],"warning":"cargo-outdated not installed"}\n' "$manager"
-                return
+            tool=cargo
+            if ! command -v cargo-outdated &>/dev/null; then
+                _dep_scan_error "$manager" missing_tool "cargo-outdated is not installed"
+                return 3
             fi
-            output=$(cd "$repo_path" && cargo outdated --format json 2>/dev/null || true)
-            if [[ -n "$output" ]]; then
-                # cargo outdated returns: {"dependencies": [{"name": "pkg", "project": "cur", "latest": "x"}]}
-                local json_array
-                json_array=$(echo "$output" | jq '.dependencies | map({name: .name, current: .project, latest: .latest})' 2>/dev/null || echo "[]")
-                printf '{"manager":"%s","outdated":%s}\n' "$manager" "$json_array"
-                return
-            fi
-            printf '{"manager":"%s","outdated":[]}\n' "$manager"
+            # cargo-outdated emits one JSON object per workspace member, even
+            # when that member is current. Scan editable direct dependencies;
+            # transitive rows cannot identify a manifest update to make.
+            scan_command=(cargo outdated --workspace --root-deps-only --format json)
+            filter='def cargo_name:
+                nonempty_string and (test("->|[[:space:][:cntrl:]]") | not);
+                def cargo_version:
+                type == "string" and test("\\A(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?:-((?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\\+([0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*))?\\z");
+                if length > 0 and all(.[]; type == "object" and .error == null
+                    and (.crate_name | cargo_name) and (.dependencies | type == "array"))
+                    and ((map(.crate_name) | unique | length) == length)
+                then [.[] | .crate_name as $crate_name | .dependencies[] |
+                    if type == "object" and (.name | cargo_name)
+                        and (.project | cargo_version) and (.latest | cargo_version)
+                        and (.compat == "---" or .compat == "Removed" or (.compat | cargo_version))
+                        and (.kind == null or .kind == "Normal" or .kind == "Development" or .kind == "Build")
+                        and (.platform == null or (.platform | nonempty_string))
+                    then {name,current:.project,latest,compat,kind,platform,crate_name:$crate_name}
+                    else error("Cargo dependency requires version-valued project/latest and valid context") end]
+                else error("Invalid or repeated cargo-outdated workspace member") end'
             ;;
-
         go)
-            output=$(cd "$repo_path" && go list -m -u -json all 2>/dev/null || true)
-            if [[ -n "$output" ]]; then
-                # go list returns NDJSON, parse it
-                local json_array
-                json_array=$(echo "$output" | jq -s '[.[] | select(.Update != null) | {name: .Path, current: .Version, latest: .Update.Version}]' 2>/dev/null || echo "[]")
-                printf '{"manager":"%s","outdated":%s}\n' "$manager" "$json_array"
-                return
-            fi
-            printf '{"manager":"%s","outdated":[]}\n' "$manager"
+            tool=go
+            scan_command=(go list -m -u -json all)
+            filter='if length > 0 and all(.[]; type == "object" and (.Path | nonempty_string)
+                and .Error == null and (.Update == null or
+                    (.Update | type == "object" and .Error == null and (.Version | nonempty_string))))
+                then [.[] | select(.Update != null) | {name:.Path,current:.Version,latest:.Update.Version}]
+                else error("Invalid or incomplete go module result") end'
             ;;
-
         composer)
-            output=$(cd "$repo_path" && composer outdated --format=json 2>/dev/null || true)
-            if [[ -n "$output" ]]; then
-                # composer returns: {"installed": [{"name": "pkg", "version": "cur", "latest": "x"}]}
-                local json_array
-                json_array=$(echo "$output" | jq '.installed // [] | map({name: .name, current: .version, latest: .latest})' 2>/dev/null || echo "[]")
-                printf '{"manager":"%s","outdated":%s}\n' "$manager" "$json_array"
-                return
-            fi
-            printf '{"manager":"%s","outdated":[]}\n' "$manager"
+            tool=composer
+            scan_command=(composer outdated --format=json)
+            filter='one | if type == "object" and .error == null and (.installed | type == "array")
+                then .installed | map({name,current:.version,latest})
+                else error("Invalid Composer result") end'
             ;;
-
-        bundler)
-            output=$(cd "$repo_path" && bundle outdated --parseable 2>/dev/null || true)
-            if [[ -n "$output" ]]; then
-                # bundle outdated --parseable returns: pkg (newest x.y.z, installed a.b.c)
-                # Build JSON array using jq for proper escaping
-                local json_array="[]"
-                while IFS= read -r line; do
-                    [[ -z "$line" ]] && continue
-                    local name current latest
-                    # Parse: "pkg (newest x.y.z, installed a.b.c, requested ~> m.n)"
-                    name=$(echo "$line" | sed -E 's/^([^ ]+) .*/\1/')
-                    latest=$(echo "$line" | sed -E 's/.*newest ([^,)]+).*/\1/')
-                    current=$(echo "$line" | sed -E 's/.*installed ([^,)]+).*/\1/')
-                    if [[ -n "$name" && -n "$current" && -n "$latest" ]]; then
-                        json_array=$(echo "$json_array" | jq --arg n "$name" --arg c "$current" --arg l "$latest" \
-                            '. + [{name: $n, current: $c, latest: $l}]')
-                    fi
-                done <<< "$output"
-                printf '{"manager":"%s","outdated":%s}\n' "$manager" "$json_array"
-                return
-            fi
-            printf '{"manager":"%s","outdated":[]}\n' "$manager"
+        yarn|pnpm|bundler|maven|gradle)
+            _dep_scan_error "$manager" unsupported_scan "Dependency discovery for $manager is not implemented"
+            return 3
             ;;
-
-        maven)
-            # Maven versions plugin requires specific setup
-            output=$(cd "$repo_path" && mvn versions:display-dependency-updates -DprocessDependencyManagement=false -q 2>/dev/null || true)
-            if [[ -n "$output" ]]; then
-                # Parse Maven output (text format) - this is a simplified version
-                local json_array="[]"
-                printf '{"manager":"%s","outdated":%s,"note":"Run mvn versions:display-dependency-updates for details"}\n' "$manager" "$json_array"
-                return
-            fi
-            printf '{"manager":"%s","outdated":[]}\n' "$manager"
-            ;;
-
-        gradle)
-            # Gradle requires plugins for version checking
-            printf '{"manager":"%s","outdated":[],"note":"Use gradle-versions-plugin for dependency updates"}\n' "$manager"
-            ;;
-
         *)
-            printf '{"manager":"%s","outdated":[],"error":"Unsupported manager"}\n' "$manager"
+            _dep_scan_error "$manager" unsupported_manager "Unknown package manager: $manager"
+            return 3
             ;;
     esac
+
+    if ! command -v "$tool" &>/dev/null; then
+        _dep_scan_error "$manager" missing_tool "$tool is not installed"
+        return 3
+    fi
+    output=$(cd "$repo_path" && "${scan_command[@]}") || command_rc=$?
+    # npm uses exit 1 for a nonempty outdated set. All other failures remain
+    # failures, even when a tool emitted a valid-looking partial JSON result.
+    if [[ "$command_rc" -ne 0 && ( "$manager" != npm || "$command_rc" -ne 1 ) ]]; then
+        _dep_scan_error "$manager" command_failed "$tool dependency scan exited $command_rc"
+        return 3
+    fi
+    if ! json_array=$(printf '%s\n' "$output" | jq -cse '
+        def nonempty_string: type == "string" and length > 0;
+        def one: if length == 1 then .[0] else error("Expected one JSON result") end;
+        '"$filter"' |
+        if type == "array" and all(.[]; type == "object" and
+            (.name | nonempty_string) and (.current | nonempty_string) and (.latest | nonempty_string))
+        then . else error("Invalid dependency records") end
+    '); then
+        _dep_scan_error "$manager" invalid_output "$tool returned invalid or incomplete dependency data"
+        return 3
+    fi
+    if [[ "$command_rc" -eq 1 && "$json_array" == '[]' ]]; then
+        _dep_scan_error "$manager" command_failed "npm exited 1 without any outdated dependencies"
+        return 3
+    fi
+    jq -cn --arg manager "$manager" --argjson outdated "$json_array" \
+        '{manager:$manager,status:"ok",outdated:$outdated}'
 }
 
 #------------------------------------------------------------------------------
@@ -1285,6 +1914,11 @@ get_dirty_repos() {
         esac
     done
 
+    local configured_repos
+    if ! configured_repos=$(get_all_repos); then
+        log_error "Could not read configured repositories; dirty-repository scan is incomplete"
+        return 3
+    fi
     local -a dirty_repos=()
     local spec url branch custom_name local_path repo_id
 
@@ -1323,7 +1957,7 @@ get_dirty_repos() {
         if [[ -n "$status_output" ]]; then
             dirty_repos+=("$local_path")
         fi
-    done < <(get_all_repos)
+    done < <(printf '%s\n' "$configured_repos")
 
     # Output results
     if [[ "$json_output" == "true" ]]; then
@@ -1360,16 +1994,650 @@ get_dirty_repos() {
 # Wrapper for spawning AI coding sessions via ntm (Named Tmux Manager)
 #------------------------------------------------------------------------------
 
-# Spawn an ntm session for AI-assisted operations on a repository.
-# Usage: spawn_ai_session <repo_path> <prompt_file> [timeout_seconds] [--agent=claude|codex|gemini]
-# Output: JSON status to stdout {"session":"name","status":"success|timeout|failed","duration_seconds":N}
-# Returns: 0 on success, 1 on timeout, 2 on failure
+# Retain the original index and raw working files before a provider starts.
+# The private index describes the original working version, including literal
+# untracked paths, deletions and modes. Partial staging is recovery evidence;
+# it does not require an extra commit of the staged intermediate version.
+capture_ai_requested_content() {
+    local repo_path="$1" before_head="$2" artifact_dir="$3"
+    local original_index path parent snapshot_tree metadata mode sha _old_mode _old_sha _change
+    local requests='[]' snapshot_index="$artifact_dir/requested.index"
+    local -A requested_seen=()
+    original_index=$(git -C "$repo_path" rev-parse --git-path index) || return 2
+    [[ "$original_index" == /* ]] || original_index="$repo_path/$original_index"
+    if [[ -f "$original_index" ]]; then
+        cp "$original_index" "$artifact_dir/before.index.raw" || return 2
+    fi
+    git -C "$repo_path" diff --cached --no-renames --name-only -z "$before_head" > "$artifact_dir/requested-paths" || return 2
+    git -C "$repo_path" diff --no-renames --name-only -z "$before_head" >> "$artifact_dir/requested-paths" || return 2
+    git -C "$repo_path" ls-files --others --exclude-standard -z >> "$artifact_dir/requested-paths" || return 2
+    GIT_INDEX_FILE="$snapshot_index" git -C "$repo_path" read-tree "$before_head" || return 2
+    mkdir -p "$artifact_dir/before-files" || return 2
+    while IFS= read -r -d '' path; do
+        # Cached and working diffs can name the same literal path. A repeated
+        # deletion no longer exists in the private index after its first add.
+        [[ ${requested_seen["$path"]:-false} != true ]] || continue
+        requested_seen["$path"]=true
+        if [[ -f "$repo_path/$path" || -L "$repo_path/$path" ]]; then
+            parent="${path%/*}"
+            [[ "$parent" == "$path" ]] || mkdir -p "$artifact_dir/before-files/$parent" || return 2
+            cp -pP -- "$repo_path/$path" "$artifact_dir/before-files/$path" || return 2
+        fi
+        GIT_INDEX_FILE="$snapshot_index" git --literal-pathspecs -C "$repo_path" add -A -- "$path" || return 2
+    done < "$artifact_dir/requested-paths"
+    snapshot_tree=$(GIT_INDEX_FILE="$snapshot_index" git -C "$repo_path" write-tree) || return 2
+    printf '%s\n' "$snapshot_tree" > "$artifact_dir/requested.tree" || return 2
+    git -C "$repo_path" diff-tree -r --no-commit-id --no-renames --no-abbrev --raw -z "$before_head" "$snapshot_tree" > "$artifact_dir/requested-entries" || return 2
+    while IFS= read -r -d '' metadata && IFS= read -r -d '' path; do
+        run_with_input "$metadata" read -r _old_mode mode _old_sha sha _change
+        requests=$(run_with_input "$requests" jq -c --arg path "$path" --arg mode "$mode" --arg sha "$sha" '. + [{path:$path,mode:$mode,sha:$sha}]') || return 2
+    done < "$artifact_dir/requested-entries"
+    printf '%s\n' "$requests" > "$artifact_dir/requested-content.json" || return 2
+    printf '%s\n' "$requests"
+}
+
+# ai-sync's commit-only request must retain the original working versions in
+# the final candidate. A commit followed by a revert is still incomplete work.
+unpreserved_ai_requested_content() {
+    local repo_path="$1" requests="$2" artifact_dir="$3" after_head="$4"
+    local request path mode sha entry metadata found missing='[]'
+    run_with_input "$requests" jq -e 'type == "array" and all(.[]; type == "object" and
+        (.path | type == "string" and length > 0) and
+        (.mode == "000000" or .mode == "100644" or .mode == "100755" or .mode == "120000" or .mode == "160000") and
+        (.sha | type == "string" and test("^[0-9a-f]{40}([0-9a-f]{24})?$")))' >/dev/null || return 2
+    while IFS= read -r request; do
+        IFS= read -r -d '' path < <(run_with_input "$request" jq -j '.path, "\u0000"') || return 2
+        mode=$(run_with_input "$request" jq -r '.mode') || return 2
+        sha=$(run_with_input "$request" jq -r '.sha') || return 2
+        found=false
+        git --literal-pathspecs -C "$repo_path" ls-tree -z "$after_head" -- "$path" > "$artifact_dir/requested-candidate-entry" || return 2
+        if [[ "$mode" == 000000 ]]; then
+            [[ -s "$artifact_dir/requested-candidate-entry" ]] || found=true
+        elif IFS= read -r -d '' entry < "$artifact_dir/requested-candidate-entry"; then
+            metadata="${entry%%$'\t'*}"
+            [[ "${metadata%% *}" != "$mode" || "${metadata##* }" != "$sha" || "${entry#*$'\t'}" != "$path" ]] || found=true
+        fi
+        if [[ "$found" == false ]]; then
+            missing=$(run_with_input "$missing" jq -c --argjson request "$request" '. + [$request]') || return 2
+        fi
+    done < <(run_with_input "$requests" jq -c '.[]')
+    printf '%s\n' "$missing"
+}
+
+# Verify Git work separately from the transport's idle/completion signal.
+capture_ai_session_work() {
+    local repo_path="$1" before_head="$2" before_ref="$3" artifact_dir="$4"
+    local requested_content="${5:-[]}" unpreserved_requests='[]' requested_content_verified=false
+    local requested_content_policy="${6:-edit}" requested_tree="${7:-}"
+    local after_head after_ref after_tree commits='[]' remaining='[]' status=failed error='Git state could not be inspected'
+    after_head=$(git -C "$repo_path" rev-parse --verify HEAD) || after_head=""
+    after_ref=$(git -C "$repo_path" symbolic-ref --quiet HEAD) || after_ref=""
+    after_tree=$(git -C "$repo_path" rev-parse --verify "$after_head^{tree}") || after_tree=""
+    printf '%s\n' "$after_head" > "$artifact_dir/work-after.head" || return 2
+    printf '%s\n' "$after_ref" > "$artifact_dir/work-after.ref" || return 2
+    if [[ -n "$before_head" && -n "$after_head" ]]; then
+        if git -C "$repo_path" rev-list --reverse "$before_head..$after_head" > "$artifact_dir/commits" &&
+           git -C "$repo_path" diff --name-only -z HEAD > "$artifact_dir/remaining-paths" &&
+           git -C "$repo_path" ls-files --others --exclude-standard -z >> "$artifact_dir/remaining-paths"; then
+            commits=$(jq -Rsc 'split("\n") | map(select(length > 0))' "$artifact_dir/commits") || return 2
+            remaining=$(jq -Rsc 'split("\u0000") | map(select(length > 0)) | unique' "$artifact_dir/remaining-paths") || return 2
+            if [[ "$before_ref" != "$after_ref" ]] || ! git -C "$repo_path" merge-base --is-ancestor "$before_head" "$after_head"; then
+                error='Repository identity or original history changed'
+            elif [[ "$commits" == '[]' ]]; then
+                error='Session made no requested commits'
+            elif [[ "$remaining" != '[]' ]]; then
+                error='Session left requested repository work incomplete'
+            else
+                local difference_exit=0
+                git -C "$repo_path" diff --quiet "$before_head" "$after_head" >/dev/null || difference_exit=$?
+                case "$difference_exit" in
+                    0) error='New commits contain no requested file changes' ;;
+                    1)
+                        if [[ "$requested_content_policy" == edit ]]; then
+                            status=success; error=""
+                        elif [[ "$requested_content_policy" != preserve ]]; then
+                            error='Unknown requested-content policy'
+                        elif [[ -z "$requested_tree" || -z "$after_tree" ]]; then
+                            error='Original requested tree or final candidate tree could not be inspected'
+                        elif ! unpreserved_requests=$(unpreserved_ai_requested_content "$repo_path" "$requested_content" "$artifact_dir" "$after_head"); then
+                            unpreserved_requests='[]'
+                            error='Original requested-content inspection failed'
+                        elif [[ "$unpreserved_requests" != '[]' ]]; then
+                            error='Original requested content is missing from the final candidate'
+                        elif [[ "$requested_tree" != "$after_tree" ]]; then
+                            error='Final candidate contains unrequested file changes'
+                        else
+                            requested_content_verified=true; status=success; error=""
+                        fi
+                        ;;
+                    *) error="Git change comparison failed with exit $difference_exit" ;;
+                esac
+            fi
+        fi
+    fi
+    jq -cen --arg status "$status" --arg error "$error" --arg before "$before_head" --arg after "$after_head" \
+        --arg before_ref "$before_ref" --arg after_ref "$after_ref" --argjson commits "$commits" --argjson remaining "$remaining" \
+        --argjson requested "$requested_content" --argjson unpreserved "$unpreserved_requests" --argjson content_verified "$requested_content_verified" --arg content_policy "$requested_content_policy" --arg requested_tree "$requested_tree" --arg after_tree "$after_tree" \
+        '{status:$status,error:$error,before_head:$before,after_head:$after,before_ref:$before_ref,after_ref:$after_ref,commits:$commits,remaining_paths:$remaining,requested_content:$requested,unpreserved_requests:$unpreserved,requested_content_verified:$content_verified,requested_content_policy:$content_policy,requested_tree:$requested_tree,after_tree:$after_tree}'
+    [[ "$status" == success ]]
+}
+
+# Publish verified AI work through the same frozen receiver transport as sweeps.
+publish_ai_session_work() {
+    local repo_path="$1" expected_head="$2" target="$3" target_ref remote destination remote_tip old_sha
+    local receivers='[]' receiver output exit_code
+    target_ref=$(run_with_input "$target" jq -r '.ref') || return 1
+    remote=$(run_with_input "$target" jq -r '.remote') || return 1
+    [[ "$(get_commit_publication_target "$repo_path")" == "$target" ]] || return 1
+    while IFS= read -r -d '' destination; do
+        remote_tip=$(run_commit_publication_transport "$repo_path" "$remote" "$destination" inspect "$target_ref") || return 1
+        old_sha="${remote_tip%%$'\t'*}"
+        if [[ -n "$old_sha" ]]; then
+            run_commit_publication_transport "$repo_path" "$remote" "$destination" fetch "$target_ref" || return 1
+            git -C "$repo_path" merge-base --is-ancestor "$old_sha" "$expected_head" || return 1
+        fi
+        scan_commit_publication "$repo_path" "$old_sha" "$expected_head" || return 1
+        receivers=$(run_with_input "$receivers" jq -c --arg url "$destination" --arg sha "$old_sha" '. + [{url:$url,sha:$sha}]') || return 1
+    done < <(run_with_input "$target" jq -j '.urls[] | ., "\u0000"')
+    if [[ "$(git -C "$repo_path" rev-parse HEAD)" != "$expected_head" ]] ||
+       [[ "$(get_commit_publication_target "$repo_path")" != "$target" ]] || repo_is_dirty "$repo_path"; then
+        log_error "Verified AI work or publication destination changed before publication"
+        return 1
+    fi
+    while IFS= read -r receiver; do
+        destination=$(run_with_input "$receiver" jq -r '.url') || return 1
+        old_sha=$(run_with_input "$receiver" jq -r '.sha') || return 1
+        if output=$(run_commit_publication_transport "$repo_path" "$remote" "$destination" push "$target_ref" "$expected_head" "$old_sha" 2>&1); then
+            exit_code=0
+        else
+            exit_code=$?
+        fi
+        if [[ "$exit_code" -ne 0 ]]; then
+            log_error "Requested AI publication failed: $output"
+            return "$exit_code"
+        fi
+        remote_tip=$(run_commit_publication_transport "$repo_path" "$remote" "$destination" inspect "$target_ref") || return 1
+        [[ "${remote_tip%%$'\t'*}" == "$expected_head" ]] || return 1
+    done < <(run_with_input "$receivers" jq -c '.[]')
+}
+
+# Run the configured project tests against the already validated candidate.
+# Retain raw streams and reinspect work without changing the candidate or index.
+verify_ai_session_tests() {
+    local repo_path="$1" test_command="$2" timeout_seconds="$3" artifact_dir="$4" work_json="$5"
+    local gate_output gate_json=null gate_exit=0 post_work post_exit=0 unchanged=false status=failed
+    local before_head before_ref expected_head requested_content content_policy requested_tree error receipt
+    for receipt in test-result.stdout test.exit_code test-work; do
+        if [[ -e "$artifact_dir/$receipt" || -L "$artifact_dir/$receipt" ]]; then
+            jq -cn --arg command "$test_command" \
+                '{required:true,status:"failed",command:$command,ran:false,ok:false,exit_code:2,
+                  work_unchanged:false,verified_head:null,error:"Test validation artifact collision"}'
+            return 2
+        fi
+    done
+    mkdir "$artifact_dir/test-work" || return 2
+    before_head=$(run_with_input "$work_json" jq -er '.before_head') || return 2
+    before_ref=$(run_with_input "$work_json" jq -er '.before_ref') || return 2
+    expected_head=$(run_with_input "$work_json" jq -er '.after_head') || return 2
+    requested_content=$(run_with_input "$work_json" jq -c '.requested_content') || return 2
+    content_policy=$(run_with_input "$work_json" jq -er '.requested_content_policy') || return 2
+    requested_tree=$(run_with_input "$work_json" jq -r '.requested_tree') || return 2
+    gate_output=$(run_test_gate "$repo_path" "$test_command" "$timeout_seconds" "$artifact_dir") || gate_exit=$?
+    ( set -C
+      printf '%s\n' "$gate_output" > "$artifact_dir/test-result.stdout" &&
+      printf '%s\n' "$gate_exit" > "$artifact_dir/test.exit_code"
+    ) || return 2
+    gate_json=$(run_with_input "$gate_output" jq -cs 'if length == 1 and (.[0] | type == "object") then .[0] else null end') || gate_json=null
+    post_work=$(capture_ai_session_work "$repo_path" "$before_head" "$before_ref" "$artifact_dir/test-work" \
+        "$requested_content" "$content_policy" "$requested_tree") || post_exit=$?
+    printf '%s\n' "$post_work" > "$artifact_dir/test-work/work.json" || return 2
+    if [[ "$post_exit" -eq 0 ]] && run_with_input "$post_work" jq -e --argjson before "$work_json" \
+        '.status == "success" and .after_head == $before.after_head and .after_ref == $before.after_ref' >/dev/null; then
+        unchanged=true
+    fi
+    if [[ "$gate_exit" -ne 0 ]] || ! run_with_input "$gate_json" jq -e --arg command "$test_command" \
+        '.ran == true and .ok == true and .exit_code == 0 and .command == $command' >/dev/null; then
+        error='Configured project tests failed or returned an invalid result'
+    elif [[ "$unchanged" != true ]]; then
+        error='Project tests changed the validated candidate or left repository work incomplete'
+    else
+        status=success; error=""
+    fi
+    jq -cen --arg status "$status" --arg command "$test_command" --arg error "$error" \
+        --arg head "$expected_head" --argjson gate "$gate_json" --argjson exit_code "$gate_exit" --argjson unchanged "$unchanged" \
+        '{required:true,status:$status,command:$command,ran:($gate.ran == true),ok:($gate.ok == true),
+          exit_code:$exit_code,work_unchanged:$unchanged,verified_head:(if $unchanged then $head else null end),
+          result:$gate,error:$error}' || return 2
+    [[ "$status" == success ]]
+}
+
+validate_ai_session_result() {
+    local result="$1" actual_exit="$2" expected_repo="$3"
+    local expected_test_command="${4:-}" tests_required=false
+    local expected_dependency="${5:-null}"
+    [[ $# -lt 4 ]] || tests_required=true
+    expected_repo=$(cd "$expected_repo" && pwd -P) || return 1
+    printf '%s\n' "$result" | jq -es --argjson actual_exit "$actual_exit" --arg repo "$expected_repo" \
+        --arg command "$expected_test_command" --argjson tests_required "$tests_required" --argjson dependency "$expected_dependency" '
+        length == 1 and (.[0] as $r |
+            $r.schema_version == 1 and $r.repo == $repo and $r.exit_code == $actual_exit and
+            ($r.transport.status == "idle" or $r.transport.status == "failed" or $r.transport.status == "timeout") and
+            ($r.work.status == "success" or $r.work.status == "failed") and
+            ($r.work.commits | type == "array") and ($r.work.remaining_paths | type == "array") and
+            ($r.publication.no_push | type == "boolean") and
+            (if $r.status == "success" then
+                $actual_exit == 0 and $r.transport.status == "idle" and $r.work.status == "success" and
+                ($r.work.commits | length > 0) and ($r.work.remaining_paths | length == 0) and
+                ($r.work.unpreserved_requests | type == "array" and length == 0) and
+                (if $r.work.requested_content_policy == "preserve" then
+                    $r.work.requested_content_verified == true and
+                    ($r.work.requested_tree | type == "string" and test("^[0-9a-f]{40}([0-9a-f]{24})?$")) and $r.work.requested_tree == $r.work.after_tree
+                 else $r.work.requested_content_policy == "edit" and $r.work.requested_content_verified == false end) and
+                (if $tests_required or $r.tests.required == true then
+                    $r.tests.required == true and $r.tests.status == "success" and
+                    $r.tests.ran == true and $r.tests.ok == true and $r.tests.exit_code == 0 and
+                    $r.tests.work_unchanged == true and
+                    ($r.tests.verified_head | type == "string" and test("^[0-9a-f]{40}([0-9a-f]{24})?$")) and
+                    $r.tests.verified_head == $r.work.after_head and
+                    ($r.tests.command | type == "string" and test("\\S")) and
+                    (if $tests_required then $r.tests.command == $command else true end)
+                 else $r.tests == null or ($r.tests.required == false and $r.tests.status == "not_requested") end) and
+                (if $dependency != null then
+                    $r.dependency.status == "success" and $r.dependency.manager == $dependency.manager and
+                    $r.dependency.name == $dependency.name and $r.dependency.requested_version == $dependency.latest and
+                    ($r.dependency.actual_version | ltrimstr("v")) == ($dependency.latest | ltrimstr("v")) and
+                    $r.dependency.verified_head == $r.work.after_head and
+                    $r.dependency.install.ran == true and $r.dependency.install.ok == true and
+                    $r.dependency.install.exit_code == 0 and $r.dependency.installed.status == "success" and
+                    $r.cleanup.status == "confirmed" and $r.publication.no_push == true
+                 else true end) and
+                (if $r.publication.no_push then $r.publication.status == "not_requested" else $r.publication.status == "success" end)
+             else $actual_exit != 0 and ($r.status == "failed" or $r.status == "timeout") end))
+    ' >/dev/null
+}
+
+# Only the verified final tree of one dependency may enter retained history.
+# The owned agent has stopped; its intermediate commits stay in this clone.
+prepare_dep_update_candidate() {
+    local repo_path="$1" request="$2" before_snapshot="$3" work="$4" evidence="$5"
+    local after_snapshot verification before_head after_head after_ref after_tree allowed_files changed path entry mode before_mode
+    local candidate message name old_version new_version
+    before_head=$(run_with_input "$work" jq -er '.before_head') || return 2
+    after_head=$(run_with_input "$work" jq -er '.after_head') || return 2
+    after_ref=$(run_with_input "$work" jq -er '.after_ref') || return 2
+    after_tree=$(run_with_input "$work" jq -er '.after_tree') || return 2
+    after_snapshot=$(dep_update_snapshot "$repo_path" "$request") || {
+        printf '%s\n' "$after_snapshot"
+        return 1
+    }
+    printf '%s\n' "$after_snapshot" > "$evidence/dependency-after.json" || return 2
+    verification=$(dep_update_verify "$before_snapshot" "$after_snapshot" "$request") || {
+        printf '%s\n' "$verification"
+        return 1
+    }
+    allowed_files=$(run_with_input "$before_snapshot" jq -ce '.files | select(type == "array" and length > 0 and all(.[]; type == "string" and length > 0))') || return 2
+    git -C "$repo_path" diff --name-only -z "$before_head" "$after_head" > "$evidence/dependency-paths" || return 2
+    changed=$(jq -Rsc 'split("\u0000") | map(select(length > 0))' "$evidence/dependency-paths") || return 2
+    if ! run_with_input "$changed" jq -e --argjson files "$allowed_files" 'length > 0 and all(.[]; . as $p | $files | index($p) != null)' >/dev/null; then
+        jq -cn --argjson changed "$changed" '{status:"unverified",error_code:"unexpected_changes",error:"Dependency attempt changed files outside its manifest and lockfile",changed_paths:$changed}'
+        return 1
+    fi
+    while IFS= read -r -d '' path; do
+        git --literal-pathspecs -C "$repo_path" ls-tree -z "$after_head" -- "$path" > "$evidence/dependency-entry" || return 2
+        IFS= read -r -d '' entry < "$evidence/dependency-entry" || return 2
+        mode=${entry%% *}
+        if [[ "$mode" != 100644 && "$mode" != 100755 ]]; then
+            jq -cn '{status:"unverified",error_code:"unsafe_file_type",error:"Dependency files must remain regular tracked files"}'
+            return 1
+        fi
+        git --literal-pathspecs -C "$repo_path" ls-tree -z "$before_head" -- "$path" > "$evidence/dependency-before-entry" || return 2
+        IFS= read -r -d '' entry < "$evidence/dependency-before-entry" || return 2
+        before_mode=${entry%% *}
+        if [[ "$mode" != "$before_mode" ]]; then
+            jq -cn '{status:"unverified",error_code:"unexpected_file_mode",error:"Dependency updates must preserve manifest and lockfile modes"}'
+            return 1
+        fi
+    done < "$evidence/dependency-paths"
+    if ! dep_update_repo_matches "$repo_path" "$after_head" "$after_ref"; then
+        jq -cn '{status:"unverified",error_code:"candidate_changed",error:"Native dependency inspection changed the candidate"}'
+        return 1
+    fi
+    name=$(run_with_input "$request" jq -er '.name') || return 2
+    old_version=$(run_with_input "$verification" jq -er '.before_version') || return 2
+    new_version=$(run_with_input "$verification" jq -er '.actual_version') || return 2
+    message="chore(deps): update $name from $old_version to $new_version"
+    candidate=$(printf '%s\n' "$message" | git -C "$repo_path" commit-tree "$after_tree" -p "$before_head") || return 2
+    # Tree/index/worktree stay identical. Compare-and-swap only the private ref.
+    git -C "$repo_path" update-ref "$after_ref" "$candidate" "$after_head" || return 2
+    run_with_input "$verification" jq -c --arg head "$candidate" --argjson paths "$changed" \
+        '. + {verified_head:$head,changed_paths:$paths}'
+}
+
+# Run an inherited Bash worker in its own process group under one absolute
+# deadline. The caller retains its group; ordinary worker children stay owned.
+run_inherited_ai_deadline() {
+    local deadline="$1" output_file="$2" error_file="$3"
+    shift 3
+    (
+        if (( SECONDS >= deadline )); then
+            : > "$output_file"
+            : > "$error_file"
+            return 124
+        fi
+        set -m
+        ( set +m; "$@" ) > "$output_file" 2> "$error_file" &
+        local ai_deadline_worker_pid="${!:-}" worker_exit=0 stop_exit=0 grace_deadline
+        # Only the worker needs a new group; polls must not create more jobs.
+        set +m
+        [[ "$ai_deadline_worker_pid" =~ ^[1-9][0-9]*$ ]] || return 3
+        trap 'stop_exit=130' INT
+        trap 'stop_exit=143' TERM
+        while kill -0 "$ai_deadline_worker_pid" 2>/dev/null; do
+            if [[ "$stop_exit" -ne 0 ]]; then break; fi
+            if (( SECONDS >= deadline )); then stop_exit=124; break; fi
+            sleep 0.05
+        done
+        if [[ "$stop_exit" -ne 0 ]]; then
+            kill -TERM -- "-$ai_deadline_worker_pid" 2>/dev/null || true
+            grace_deadline=$((SECONDS + 1))
+            while kill -0 -- "-$ai_deadline_worker_pid" 2>/dev/null && (( SECONDS < grace_deadline )); do sleep 0.05; done
+            kill -KILL -- "-$ai_deadline_worker_pid" 2>/dev/null || true
+            wait "$ai_deadline_worker_pid" 2>/dev/null || true
+            return "$stop_exit"
+        fi
+        wait "$ai_deadline_worker_pid" || worker_exit=$?
+        if (( SECONDS >= deadline )); then return 124; fi
+        return "$worker_exit"
+    )
+}
+
+stop_owned_ai_session() {
+    local session_name="$1" artifact_dir="$2" probe_exit=0 stop_exit=0
+    nhm kill "$session_name" --force > "$artifact_dir/stop.stdout" 2> "$artifact_dir/stop.stderr" || stop_exit=$?
+    if [[ "$stop_exit" -ne 0 ]]; then
+        printf 'failed\n' > "$artifact_dir/cleanup.status"
+        return "$stop_exit"
+    fi
+    # Fork (arosl): nhm_session_exists answers as tmux has-session does.
+    nhm_session_exists "$session_name" > "$artifact_dir/stop-probe.stdout" 2> "$artifact_dir/stop-probe.stderr" || probe_exit=$?
+    if [[ "$probe_exit" -ne 1 ]]; then
+        printf 'failed\n' > "$artifact_dir/cleanup.status"
+        log_error "Owned NTM session absence could not be confirmed"
+        return 2
+    fi
+    printf 'confirmed\n' > "$artifact_dir/cleanup.status"
+}
+
+incomplete_ai_session_result() {
+    local operation_exit="$1" cleanup_status="$2" cleanup_exit="$3"
+    local status=failed transport=failed publication=blocked phase=preflight before="" before_ref="" after="" after_ref="" work='{}' commits='[]' remaining='[]'
+    local error='AI workflow ended without a valid completed result' tests_json dependency_json=null
+    if [[ -f "$artifact_dir/dependency.json" ]] && jq -es 'length == 1 and (.[0] | type == "object")' "$artifact_dir/dependency.json" >/dev/null; then
+        dependency_json=$(jq -c 'if .status == "success" then . + {status:"unverified",error_code:"incomplete_validation",error:"Dependency validation did not complete"} else . end' "$artifact_dir/dependency.json") || return 2
+    fi
+    tests_json=$(jq -cn --argjson required "$session_tests_requested" --arg command "$session_test_command" \
+        '{required:$required,command:$command,status:(if $required then "not_started" else "not_requested" end)}') || return 2
+    if [[ -f "$artifact_dir/tests.json" ]] && jq -es 'length == 1 and (.[0] | type == "object")' "$artifact_dir/tests.json" >/dev/null; then
+        tests_json=$(cat "$artifact_dir/tests.json") || return 2
+    elif [[ -f "$artifact_dir/test.started" ]]; then
+        tests_json=$(run_with_input "$tests_json" jq -c '.status="incomplete"') || return 2
+    fi
+    [[ "$operation_exit" -ne 124 ]] || { status=timeout; transport=timeout; error='Whole-operation AI deadline expired'; }
+    [[ "$no_push" != true ]] || publication=not_requested
+    [[ ! -f "$artifact_dir/publication.started" ]] || publication=uncertain
+    [[ ! -f "$artifact_dir/publication.confirmed" ]] || publication=success
+    [[ ! -f "$artifact_dir/phase" ]] || phase=$(cat "$artifact_dir/phase")
+    [[ ! -f "$artifact_dir/before.head" ]] || before=$(cat "$artifact_dir/before.head")
+    [[ ! -f "$artifact_dir/before.ref" ]] || before_ref=$(cat "$artifact_dir/before.ref")
+    [[ ! -f "$artifact_dir/work-after.head" ]] || after=$(cat "$artifact_dir/work-after.head")
+    [[ ! -f "$artifact_dir/work-after.ref" ]] || after_ref=$(cat "$artifact_dir/work-after.ref")
+    if [[ -f "$artifact_dir/work.json" ]] && jq -es 'length == 1 and (.[0].commits | type == "array") and (.[0].remaining_paths | type == "array")' "$artifact_dir/work.json" >/dev/null; then
+        work=$(jq -c '.observed_status=.status | .status="failed" | .verified=false | .error="Preserved work observation is not a completed-operation result"' "$artifact_dir/work.json") || return 2
+    else
+        [[ ! -f "$artifact_dir/commits" ]] || commits=$(jq -Rsc 'split("\n") | map(select(length > 0))' "$artifact_dir/commits")
+        [[ ! -f "$artifact_dir/remaining-paths" ]] || remaining=$(jq -Rsc 'split("\u0000") | map(select(length > 0)) | unique' "$artifact_dir/remaining-paths")
+        work=$(jq -cen --arg before "$before" --arg before_ref "$before_ref" --arg after "$after" --arg after_ref "$after_ref" --argjson commits "$commits" --argjson remaining "$remaining" \
+            '{status:"failed",verified:false,error:"Work inspection did not complete",before_head:$before,before_ref:$before_ref,after_head:$after,after_ref:$after_ref,commits:$commits,remaining_paths:$remaining,remaining_paths_verified:false}') || return 2
+    fi
+    [[ "$cleanup_status" == confirmed || "$cleanup_status" == not_started ]] || error+='; owned-session cleanup remains uncertain'
+    jq -cen --arg session "$session_name" --arg repo "$repo_path" --arg agent "$agent_type" --arg status "$status" --arg transport "$transport" \
+        --arg error "$error" --arg evidence "$artifact_dir" --arg phase "$phase" --arg cleanup "$cleanup_status" --arg publication "$publication" \
+        --argjson work "$work" --argjson tests "$tests_json" --argjson dependency "$dependency_json" --argjson operation_exit "$operation_exit" --argjson cleanup_exit "$cleanup_exit" --argjson no_push "$no_push" \
+        --argjson seconds "$timeout_seconds" --argjson duration "$((SECONDS - ai_operation_entry))" \
+        '{schema_version:1,session:$session,repo:$repo,agent:$agent,status:$status,error:$error,exit_code:1,duration_seconds:$duration,transport:{status:$transport,exit_code:$operation_exit},work:$work,tests:$tests,dependency:$dependency,publication:{no_push:$no_push,status:$publication},cleanup:{status:$cleanup,exit_code:$cleanup_exit,budget_seconds:2},deadline:{seconds:$seconds,expired:($operation_exit==124),phase:$phase},evidence_dir:$evidence}'
+}
+
+run_ai_session_workflow() {
+    local ai_session_worker_active=true before_head before_ref publication_target=null requested_content requested_tree
+    local transport=failed transport_exit=2 status=failed result_exit=2 error='spawn failed' cleanup_status=not_started cleanup_exit=0
+    local dependency_request="${session_dependency_request:-null}" dependency_before=null dependency_json=null dependency_exit=0
+    printf 'preflight\n' > "$artifact_dir/phase"
+    if [[ "$dependency_request" != null ]] && ! dep_update_git_environment_safe; then
+        run_with_input "$dependency_request" jq -c \
+            '. + {status:"unverified",error_code:"unsafe_git_environment",error:"Inherited Git routing overrides prevent repository ownership verification"}' > "$artifact_dir/dependency.json" || return 2
+        return 1
+    fi
+    before_head=$(git -C "$repo_path" rev-parse --verify HEAD) || return 2
+    printf '%s\n' "$before_head" > "$artifact_dir/before.head"
+    before_ref=$(git -C "$repo_path" symbolic-ref --quiet HEAD) || return 2
+    printf '%s\n' "$before_ref" > "$artifact_dir/before.ref"
+    if [[ "$dependency_request" != null ]]; then
+        if run_with_input "$dependency_request" jq -e '(.validation_managers // [.manager]) | index("go") != null' >/dev/null &&
+           ! dep_update_go_workspace_safe "$repo_path"; then
+            run_with_input "$dependency_request" jq -c \
+                '. + {status:"unverified",error_code:"unsupported_update",error:"Go workspaces cannot be replaced with a single-module validation environment"}' > "$artifact_dir/dependency.json" || return 2
+            return 1
+        fi
+        local GOWORK=off GOTOOLCHAIN=local COMPOSER=composer.json COMPOSER_VENDOR_DIR=vendor COMPOSER_BIN_DIR=vendor/bin
+        local NPM_CONFIG_PREFIX="$repo_path"
+        export GOWORK GOTOOLCHAIN COMPOSER COMPOSER_VENDOR_DIR COMPOSER_BIN_DIR NPM_CONFIG_PREFIX
+        dep_update_repo_matches "$repo_path" "$before_head" "$before_ref" || return 2
+        dependency_before=$(dep_update_snapshot "$repo_path" "$dependency_request") || dependency_exit=$?
+        printf '%s\n' "$dependency_before" > "$artifact_dir/dependency-before.json" || return 2
+        if [[ "$dependency_exit" -ne 0 ]]; then
+            printf '%s\n' "$dependency_before" > "$artifact_dir/dependency.json" || return 2
+            return 1
+        fi
+        if run_with_input "$dependency_before" jq -e --argjson request "$dependency_request" \
+            '(.actual_version | ltrimstr("v")) == ($request.latest | ltrimstr("v"))' >/dev/null; then
+            run_with_input "$dependency_before" jq -c --argjson request "$dependency_request" \
+                '. + {status:"skipped",error_code:"already_current",before_version:.actual_version,requested_version:$request.latest}' > "$artifact_dir/dependency.json" || return 2
+            return 1
+        fi
+        if ! run_with_input "$dependency_before" jq -e --argjson request "$dependency_request" \
+            '(.actual_version | ltrimstr("v")) == ($request.current | ltrimstr("v"))' >/dev/null; then
+            run_with_input "$dependency_before" jq -c --argjson request "$dependency_request" \
+                '. + {status:"unverified",error_code:"stale_dependency_plan",before_version:.actual_version,requested_version:$request.latest,error:"The authoritative dependency baseline changed since discovery"}' > "$artifact_dir/dependency.json" || return 2
+            return 1
+        fi
+        dep_update_repo_matches "$repo_path" "$before_head" "$before_ref" || return 2
+    fi
+    if [[ "$no_push" == false ]] && ! publication_target=$(get_commit_publication_target "$repo_path"); then
+        log_error "Requested AI publication has no valid destination"
+        return 4
+    fi
+    cp "$prompt_file" "$artifact_dir/prompt.txt" || return 2
+    printf '\n%s\n' 'Perform requested work locally. Do not run any push or publication command. ru owns publication after validating completed work.' >> "$artifact_dir/prompt.txt"
+    git -C "$repo_path" diff --binary HEAD > "$artifact_dir/before.diff" || return 2
+    requested_content=$(capture_ai_requested_content "$repo_path" "$before_head" "$artifact_dir") || return 2
+    requested_tree=$(cat "$artifact_dir/requested.tree") || return 2
+    local existing_exit=0
+    nhm_session_exists "$session_name" > "$artifact_dir/ownership.stdout" 2> "$artifact_dir/ownership.stderr" || existing_exit=$?
+    [[ "$existing_exit" -eq 1 ]] || { log_error "Unique NTM session name is already occupied or could not be checked"; return 4; }
+    local -a spawn_args=(spawn "$repo_name" "--label=$session_label" "$agent_flag" --no-user --safety)
+    local spawn_exit=0
+    printf 'spawn\n' > "$artifact_dir/phase"
+    printf '%s\n' "$session_name" > "$artifact_dir/session.started"
+    log_info "Spawning $agent_type in $repo_path: $session_name"
+    # Fork (arosl): nhm's spawn takes ntm's flags; --project names the
+    # directory that ntm finds under NTM_PROJECTS_BASE.
+    GIT_ALLOW_PROTOCOL='' \
+        nhm "${spawn_args[@]}" --project="$repo_parent/$repo_name" --pane-env GIT_ALLOW_PROTOCOL= > "$artifact_dir/spawn.stdout" 2> "$artifact_dir/spawn.stderr" || spawn_exit=$?
+    transport_exit=$spawn_exit
+    if [[ "$spawn_exit" -eq 0 ]]; then
+        local prompt wait_exit=0 ready_exit=0
+        prompt=$(cat "$artifact_dir/prompt.txt") || return 2
+        printf 'readiness\n' > "$artifact_dir/phase"
+        nhm --robot-wait="$session_name" --condition=idle --wait-timeout="${timeout_seconds}s" --exit-on-error \
+            > "$artifact_dir/ready.stdout" 2> "$artifact_dir/ready.stderr" || ready_exit=$?
+        transport_exit=$ready_exit
+        if [[ "$ready_exit" -ne 0 ]] && jq -es 'length == 1 and .[0].success == false and .[0].error_code == "TIMEOUT"' "$artifact_dir/ready.stdout" >/dev/null; then
+            transport=timeout; status=timeout; result_exit=1; error='Session readiness timed out'
+        elif [[ "$ready_exit" -eq 0 ]] && jq -es 'length == 1 and .[0].success == true' "$artifact_dir/ready.stdout" >/dev/null; then
+            printf 'send\n' > "$artifact_dir/phase"
+            local send_exit=0
+            nhm --robot-send="$session_name" --type="$agent_type" --msg="$prompt" > "$artifact_dir/send.stdout" 2> "$artifact_dir/send.stderr" || send_exit=$?
+            if [[ "$send_exit" -eq 0 ]] && jq -es 'length == 1 and .[0].success == true' "$artifact_dir/send.stdout" >/dev/null; then
+                printf 'transition\n' > "$artifact_dir/phase"
+                nhm --robot-wait="$session_name" --condition=idle --wait-timeout="${timeout_seconds}s" --exit-on-error --transition \
+                    > "$artifact_dir/wait.stdout" 2> "$artifact_dir/wait.stderr" || wait_exit=$?
+                transport_exit=$wait_exit
+                if [[ "$wait_exit" -eq 0 ]] && jq -es 'length == 1 and .[0].success == true' "$artifact_dir/wait.stdout" >/dev/null; then
+                    transport=idle; error=""
+                elif [[ "$wait_exit" -ne 0 ]] && jq -es 'length == 1 and .[0].success == false and .[0].error_code == "TIMEOUT"' "$artifact_dir/wait.stdout" >/dev/null; then
+                    transport=timeout; status=timeout; result_exit=1; error='Session timed out'
+                else error='Session crashed or returned malformed completion data'; fi
+            else transport_exit=$send_exit; error='Prompt dispatch failed or returned malformed data'; fi
+        else error='Readiness failed or returned malformed data'; fi
+        printf 'tail\n' > "$artifact_dir/phase"
+        nhm --robot-tail="$session_name" --lines=200 > "$artifact_dir/tail.stdout" 2> "$artifact_dir/tail.stderr" || true
+    fi
+    # A failed spawn may already have created part of our uniquely owned session.
+    printf 'stop\n' > "$artifact_dir/phase"
+    if stop_owned_ai_session "$session_name" "$artifact_dir"; then cleanup_status=confirmed;
+    else cleanup_exit=$?; cleanup_status=failed; transport=failed; status=failed; error='Owned session could not be stopped; final state remains unstable'; fi
+    local work_json work_exit=0 publication_status=not_requested tests_json tests_exit=0
+    tests_json=$(jq -cn --argjson required "$session_tests_requested" --arg command "$session_test_command" \
+        '{required:$required,command:$command,status:(if $required then "not_started" else "not_requested" end)}') || return 2
+    [[ "$no_push" == true ]] || publication_status=blocked
+    printf 'inspection\n' > "$artifact_dir/phase"
+    if [[ "$cleanup_status" != confirmed ]]; then
+        work_json=$(jq -cen --arg before "$before_head" --arg before_ref "$before_ref" '{status:"failed",verified:false,error:"Owned-session cleanup is uncertain",before_head:$before,after_head:"",before_ref:$before_ref,after_ref:"",commits:[],remaining_paths:[],remaining_paths_verified:false}') || return 2
+        work_exit=1
+    else work_json=$(capture_ai_session_work "$repo_path" "$before_head" "$before_ref" "$artifact_dir" "$requested_content" "$requested_content_policy" "$requested_tree") || work_exit=$?; fi
+    printf '%s\n' "$work_json" > "$artifact_dir/work.json"
+    if [[ "$transport" == idle && "$work_exit" -eq 0 && "$cleanup_status" == confirmed ]]; then
+        if [[ "$dependency_request" != null ]]; then
+            printf 'dependency-validation\n' > "$artifact_dir/phase"
+            dependency_json=$(prepare_dep_update_candidate "$repo_path" "$dependency_request" "$dependency_before" "$work_json" "$artifact_dir") || dependency_exit=$?
+            if [[ "$dependency_exit" -eq 0 ]]; then
+                # Bind tests to the single normalized host commit.
+                work_json=$(capture_ai_session_work "$repo_path" "$before_head" "$before_ref" "$artifact_dir" "$requested_content" "$requested_content_policy" "$requested_tree") || dependency_exit=$?
+                printf '%s\n' "$work_json" > "$artifact_dir/work.json" || return 2
+            fi
+            if [[ "$dependency_exit" -eq 0 ]]; then
+                local install_command install_result install_exit=0 installed_result installed_exit=0
+                install_command=$(dep_update_install_command "$dependency_request") || return 2
+                mkdir "$artifact_dir/dependency-install" || return 2
+                printf 'dependency-install\n' > "$artifact_dir/phase"
+                install_result=$(run_test_gate "$repo_path" "$install_command" "$timeout_seconds" "$artifact_dir/dependency-install") || install_exit=$?
+                printf '%s\n' "$install_result" > "$artifact_dir/dependency-install/result.json" || return 2
+                if [[ "$install_exit" -ne 0 ]] || ! run_with_input "$install_result" jq -e \
+                    '.ran == true and .ok == true and .exit_code == 0' >/dev/null ||
+                    ! dep_update_repo_matches "$repo_path" "$(run_with_input "$work_json" jq -r '.after_head')" "$before_ref"; then
+                    dependency_exit=1
+                    dependency_json=$(run_with_input "$dependency_json" jq -c --argjson install "$install_result" \
+                        '. + {status:"failed",error_code:"dependency_install_failed",error:"Locked dependency installation failed or changed the candidate",install:$install}') || return 2
+                else
+                    dependency_json=$(run_with_input "$dependency_json" jq -c --argjson install "$install_result" '. + {install:$install}') || return 2
+                    installed_result=$(dep_update_verify_installed "$repo_path" "$dependency_request" "$(cat "$artifact_dir/dependency-after.json")") || installed_exit=$?
+                    printf '%s\n' "$installed_result" > "$artifact_dir/dependency-installed.json" || return 2
+                    if [[ "$installed_exit" -ne 0 ]] || ! run_with_input "$installed_result" jq -e '.status == "success"' >/dev/null; then
+                        dependency_exit=1
+                        dependency_json=$(run_with_input "$dependency_json" jq -c --argjson installed "$installed_result" \
+                            '. + {status:"unverified",error_code:"installed_version_unverified",error:"Installed package does not prove the requested version",installed:$installed}') || return 2
+                    else
+                        dependency_json=$(run_with_input "$dependency_json" jq -c --argjson installed "$installed_result" '. + {installed:$installed}') || return 2
+                    fi
+                fi
+            fi
+            printf '%s\n' "$dependency_json" > "$artifact_dir/dependency.json" || return 2
+        fi
+        if [[ "$dependency_exit" -eq 0 && "$session_tests_requested" == true ]]; then
+            printf 'tests\n' > "$artifact_dir/phase"
+            tests_json=$(verify_ai_session_tests "$repo_path" "$session_test_command" "$timeout_seconds" "$artifact_dir" "$work_json") || tests_exit=$?
+            ( set -C; printf '%s\n' "$tests_json" > "$artifact_dir/tests.json" ) || return 2
+        fi
+        if [[ "$dependency_request" != null && "$dependency_exit" -eq 0 && "$tests_exit" -eq 0 ]]; then
+            installed_exit=0
+            installed_result=$(dep_update_verify_installed "$repo_path" "$dependency_request" "$(cat "$artifact_dir/dependency-after.json")") || installed_exit=$?
+            if [[ "$installed_exit" -ne 0 ]] || ! run_with_input "$installed_result" jq -e '.status == "success"' >/dev/null ||
+               ! dep_update_repo_matches "$repo_path" "$(run_with_input "$work_json" jq -r '.after_head')" "$before_ref"; then
+                dependency_exit=1
+                dependency_json=$(run_with_input "$dependency_json" jq -c \
+                    '. + {status:"unverified",error_code:"post_test_dependency_changed",error:"Installed dependency or candidate changed during tests"}') || return 2
+            fi
+            dependency_json=$(run_with_input "$dependency_json" jq -c --argjson installed "$installed_result" '. + {installed_after_tests:$installed}') || return 2
+        fi
+        if [[ "$dependency_exit" -ne 0 ]]; then
+            status=failed; result_exit=1
+            error=$(run_with_input "$dependency_json" jq -r '.error // "Dependency change could not be verified"') || error='Dependency change could not be verified'
+        elif [[ "$tests_exit" -ne 0 ]]; then
+            status=failed; result_exit=1
+            error=$(run_with_input "$tests_json" jq -r '.error // "Project test validation failed"') || error='Project test validation failed'
+            if [[ "$dependency_request" != null ]]; then
+                dependency_json=$(run_with_input "$dependency_json" jq -c --argjson tests "$tests_json" \
+                    '. + {status:"failed",error_code:"tests_failed",tests:$tests}') || return 2
+            fi
+        else status=success; result_exit=0; fi
+        if [[ "$dependency_request" != null ]]; then
+            dependency_json=$(run_with_input "$dependency_json" jq -c --argjson tests "$tests_json" '. + {tests:$tests}') || return 2
+            printf '%s\n' "$dependency_json" > "$artifact_dir/dependency.json" || return 2
+        fi
+        if [[ "$status" == success && "$no_push" == false ]]; then
+            printf 'publication\n' > "$artifact_dir/phase"
+            printf 'started\n' > "$artifact_dir/publication.started"
+            publication_status=failed
+            if publish_ai_session_work "$repo_path" "$(run_with_input "$work_json" jq -r '.after_head')" "$publication_target" > "$artifact_dir/publication.stdout" 2> "$artifact_dir/publication.stderr"; then
+                publication_status=success
+                printf 'confirmed\n' > "$artifact_dir/publication.confirmed"
+            else status=failed; result_exit=1; error='Requested publication failed; verified local commits are retained'; fi
+        fi
+    elif [[ "$transport" == idle ]]; then error=$(run_with_input "$work_json" jq -r '.error') || error='Invalid work result'; fi
+    jq -cen --arg session "$session_name" --arg repo "$repo_path" --arg agent "$agent_type" --arg status "$status" --arg error "$error" \
+        --arg transport "$transport" --arg evidence "$artifact_dir" --arg cleanup "$cleanup_status" --arg publication "$publication_status" \
+        --argjson duration "$((SECONDS - ai_operation_entry))" --argjson exit_code "$result_exit" --argjson transport_exit "$transport_exit" \
+        --argjson work "$work_json" --argjson tests "$tests_json" --argjson dependency "$dependency_json" --argjson no_push "$no_push" --argjson seconds "$timeout_seconds" --argjson cleanup_exit "$cleanup_exit" \
+        '{schema_version:1,session:$session,repo:$repo,agent:$agent,status:$status,error:$error,exit_code:$exit_code,duration_seconds:$duration,transport:{status:$transport,exit_code:$transport_exit},work:$work,tests:$tests,dependency:$dependency,publication:{no_push:$no_push,status:$publication},cleanup:{status:$cleanup,exit_code:$cleanup_exit},deadline:{seconds:$seconds,expired:false},evidence_dir:$evidence}'
+    return "$result_exit"
+}
+
+ai_session_preflight_failure() {
+    local failure_exit="$1" failure_error="$2" publication_status=blocked deadline_seconds=null
+    [[ "$no_push" != true ]] || publication_status=not_requested
+    if [[ "$timeout_seconds" =~ ^[1-9][0-9]*$ && "${#timeout_seconds}" -le 5 && "$timeout_seconds" -le 86400 ]]; then
+        deadline_seconds="$timeout_seconds"
+    fi
+    local duration=$((SECONDS - ai_operation_entry))
+    if command -v jq >/dev/null; then
+        jq -cen --arg repo "$repo_path" --arg agent "$agent_type" --arg error "$failure_error" --arg session "$session_name" \
+            --arg evidence "$artifact_dir" --arg publication "$publication_status" --argjson no_push "$no_push" \
+            --argjson exit_code "$failure_exit" --argjson duration "$duration" --argjson seconds "$deadline_seconds" \
+            '{schema_version:1,session:$session,repo:$repo,agent:$agent,status:"failed",error:$error,exit_code:$exit_code,duration_seconds:$duration,transport:{status:"failed",exit_code:$exit_code},work:{status:"failed",verified:false,error:"Work was not started",before_head:"",before_ref:"",after_head:"",after_ref:"",commits:[],remaining_paths:[],remaining_paths_verified:false},publication:{no_push:$no_push,status:$publication},cleanup:{status:"not_started",exit_code:0},deadline:{seconds:$seconds,expired:false,phase:"preflight"},evidence_dir:$evidence}'
+    else
+        # Dependency failure still has the same public contract without jq.
+        printf '{"schema_version":1,"session":"%s","repo":"%s","agent":"%s","status":"failed","error":"%s","exit_code":%s,"duration_seconds":%s,"transport":{"status":"failed","exit_code":%s},"work":{"status":"failed","verified":false,"error":"Work was not started","before_head":"","before_ref":"","after_head":"","after_ref":"","commits":[],"remaining_paths":[],"remaining_paths_verified":false},"publication":{"no_push":%s,"status":"%s"},"cleanup":{"status":"not_started","exit_code":0},"deadline":{"seconds":%s,"expired":false,"phase":"preflight"},"evidence_dir":"%s"}\n' \
+            "$(json_escape "$session_name")" "$(json_escape "$repo_path")" "$(json_escape "$agent_type")" "$(json_escape "$failure_error")" \
+            "$failure_exit" "$duration" "$failure_exit" "$no_push" "$publication_status" "$deadline_seconds" "$(json_escape "$artifact_dir")"
+    fi
+    return "$failure_exit"
+}
+
+# Spawn configured NTM/provider work with one deadline through verified work and
+# requested host publication. Typed failure preserves artifacts and uncertainty.
+# Usage: spawn_ai_session <repo_path> <prompt_file> [seconds] [--agent=claude|codex|gemini]
 spawn_ai_session() {
+    local ai_operation_entry=$SECONDS
     local repo_path=""
     local prompt_file=""
     local timeout_seconds=600
     local agent_type="claude"
     local session_prefix="ru-ai"
+    local no_push=true
+    local requested_content_policy=edit
+    local session_test_command="" session_tests_requested=false
+    local session_dependency_request=null
+    local repo_name="" repo_parent="" artifact_dir="" session_label="" session_name="" resolved_repo=""
 
     # Parse arguments
     while [[ $# -gt 0 ]]; do
@@ -1386,8 +2654,30 @@ spawn_ai_session() {
                 session_prefix="${1#*=}"
                 shift
                 ;;
+            --no-push)
+                no_push=true
+                shift
+                ;;
+            --push)
+                no_push=false
+                shift
+                ;;
+            --preserve-requested-content)
+                requested_content_policy=preserve
+                shift
+                ;;
+            --test-command=*)
+                session_test_command="${1#*=}"
+                session_tests_requested=true
+                shift
+                ;;
+            --dependency-request=*)
+                session_dependency_request="${1#*=}"
+                shift
+                ;;
             -*)
                 log_error "spawn_ai_session: Unknown option: $1"
+                ai_session_preflight_failure 2 "Unknown option: $1"
                 return 2
                 ;;
             *)
@@ -1404,138 +2694,128 @@ spawn_ai_session() {
     done
 
     # Validate arguments
+    if [[ "$session_tests_requested" == true && ! "$session_test_command" =~ [^[:space:]] ]]; then
+        ai_session_preflight_failure 4 'test command must be nonempty'
+        return 4
+    fi
     if [[ -z "$repo_path" ]]; then
         log_error "spawn_ai_session: repo_path is required"
-        echo '{"session":"","status":"failed","error":"repo_path required"}'
+        ai_session_preflight_failure 2 'repo_path required'
         return 2
     fi
 
     if [[ ! -d "$repo_path" ]]; then
         log_error "spawn_ai_session: repo not found: $repo_path"
-        echo '{"session":"","status":"failed","error":"repo not found"}'
+        ai_session_preflight_failure 2 "repo not found: $repo_path"
+        return 2
+    fi
+    if resolved_repo=$(cd "$repo_path" && pwd -P); then
+        repo_path="$resolved_repo"
+    else
+        ai_session_preflight_failure 2 'repo path could not be resolved'
         return 2
     fi
 
     if [[ -z "$prompt_file" ]]; then
         log_error "spawn_ai_session: prompt_file is required"
-        echo '{"session":"","status":"failed","error":"prompt_file required"}'
+        ai_session_preflight_failure 2 'prompt_file required'
         return 2
     fi
 
     if [[ ! -f "$prompt_file" ]]; then
         log_error "spawn_ai_session: prompt file not found: $prompt_file"
-        echo '{"session":"","status":"failed","error":"prompt file not found"}'
+        ai_session_preflight_failure 2 "prompt file not found: $prompt_file"
         return 2
     fi
 
-    # Check nhm availability (fork, arosl: nhm is ntm's herdr counterpart)
+    if [[ ! "$timeout_seconds" =~ ^[1-9][0-9]*$ ]] || [[ "${#timeout_seconds}" -gt 5 ]] || [[ "$timeout_seconds" -gt 86400 ]]; then
+        log_error "spawn_ai_session: timeout must be an integer from 1 to 86400 seconds"
+        ai_session_preflight_failure 4 'invalid timeout'
+        return 4
+    fi
+    if ! command -v jq >/dev/null; then
+        log_error "spawn_ai_session: jq is required"
+        ai_session_preflight_failure 3 'missing dependency: jq'
+        return 3
+    fi
+    if [[ "$session_dependency_request" != null ]] &&
+       { [[ "$session_tests_requested" != true || "$no_push" != true ]] ||
+         ! run_with_input "$session_dependency_request" jq -es 'length == 1 and (.[0] | type == "object" and
+            (.name | type == "string" and length > 0) and (.manager | type == "string" and length > 0) and
+            (.latest | type == "string" and length > 0) and (.current | type == "string" and length > 0))' >/dev/null; }; then
+        ai_session_preflight_failure 4 'dependency sessions require one valid request, host tests and no direct publication'
+        return 4
+    fi
+
+    # Check nhm availability (fork, arosl: nhm is ntm's herdr counterpart,
+    # and its sessions run in herdr, so tmux is not required)
     if ! command -v nhm &>/dev/null; then
         log_error "spawn_ai_session: nhm not installed"
-        echo '{"session":"","status":"failed","error":"nhm not installed"}'
+        ai_session_preflight_failure 2 'nhm not installed'
         return 2
     fi
 
     # Generate unique session name from repo path
-    local repo_name
-    repo_name=$(basename "$repo_path")
-    local timestamp
-    timestamp=$(date +%s)
-    local session_name="${session_prefix}-${repo_name}-${timestamp}"
+    repo_name=${repo_path##*/}
+    repo_parent=${repo_path%/*}
+    if [[ "$repo_name" == *--* ]]; then
+        log_error "NTM labeled sessions require a repository basename without --"
+        ai_session_preflight_failure 4 'unsupported NTM project name'
+        return 4
+    fi
+    if ! artifact_dir=$(mktemp -d "${TMPDIR:-/tmp}/ru-ai-session.XXXXXX"); then
+        ai_session_preflight_failure 2 'session artifacts could not be created'
+        return 2
+    fi
+    session_label="${session_prefix//[^a-zA-Z0-9_-]/_}-${BASHPID:-$$}-${RANDOM}"
+    session_name="${repo_name}--${session_label}"
 
-    # Map agent type to nhm flags
-    # agent_flag is for spawn (--spawn-cc=1), send_flag is for send (--cc).
+    # Map agent type to ntm flags (nhm's spawn takes the same ones).
     # Fork (arosl): nhm has no gemini kind.
-    local agent_flag send_flag
+    local agent_flag provider
     case "$agent_type" in
-        claude|cc)  agent_flag="--spawn-cc=1"; send_flag="--cc" ;;
-        codex|cod)  agent_flag="--spawn-cod=1"; send_flag="--cod" ;;
-        antigravity|agy) agent_flag="--spawn-agy=1"; send_flag="--agy" ;;
+        claude|cc)  agent_flag="--cc=1"; agent_type=claude; provider=claude ;;
+        codex|cod)  agent_flag="--cod=1"; agent_type=codex; provider=codex ;;
+        antigravity|agy) agent_flag="--agy=1"; agent_type=antigravity; provider=agy ;;
         *)
             log_error "spawn_ai_session: Unknown agent type: $agent_type"
-            echo '{"session":"","status":"failed","error":"unknown agent type"}'
+            ai_session_preflight_failure 2 "unknown agent type: $agent_type"
             return 2
             ;;
     esac
 
-    local start_time
-    start_time=$(date +%s)
-
-    # Spawn the session in the repo directory (fork, arosl: --spawn-dir
-    # takes the place of a tmux cd) and wait until the agent is ready
-    log_info "Spawning nhm session: $session_name"
-    if ! nhm --robot-spawn="$session_name" "$agent_flag" --spawn-no-user --spawn-wait \
-            --spawn-dir="$repo_path" >/dev/null 2>&1; then
-        log_error "spawn_ai_session: Failed to spawn session"
-        echo '{"session":"'"$session_name"'","status":"failed","error":"spawn failed"}'
-        return 2
+    if ! command -v "$provider" >/dev/null; then
+        log_error "Selected AI provider is not installed: $provider"
+        ai_session_preflight_failure 3 "missing provider: $provider"
+        return 3
     fi
 
-    # Send the prompt from file
-    if ! nhm send "$session_name" "$send_flag" --file "$prompt_file" >/dev/null 2>&1; then
-        log_error "spawn_ai_session: Failed to send prompt"
-        nhm kill "$session_name" --force --no-beads >/dev/null 2>&1
-        echo '{"session":"'"$session_name"'","status":"failed","error":"send prompt failed"}'
-        return 2
-    fi
-
-    # Wait for completion with timeout
-    # Poll health status until agent shows as idle/completed or timeout
-    local elapsed=0
-    local poll_interval=10
-    local status="running"
-
-    log_info "Waiting for session completion (timeout: ${timeout_seconds}s)"
-
-    while [[ $elapsed -lt $timeout_seconds ]]; do
-        sleep "$poll_interval"
-        elapsed=$((elapsed + poll_interval))
-
-        # Check if session still exists
-        if ! nhm_session_exists "$session_name"; then
-            status="completed"
-            break
-        fi
-
-        # Check agent activity. Fork (arosl): nhm's --robot-activity is ntm's
-        # ActivityOutput; WAITING is ntm's idle prompt, STALLED its stale.
-        local activity
-        activity=$(nhm --robot-activity="$session_name" 2>/dev/null | \
-            jq -r '.agents[0].state // "UNKNOWN"' 2>/dev/null)
-
-        if [[ "$activity" == "WAITING" || "$activity" == "STALLED" ]]; then
-            # Agent appears to be done - give it a moment then check again
-            sleep 5
-            activity=$(nhm --robot-activity="$session_name" 2>/dev/null | \
-                jq -r '.agents[0].state // "UNKNOWN"' 2>/dev/null)
-
-            if [[ "$activity" == "WAITING" || "$activity" == "STALLED" ]]; then
-                status="completed"
-                break
+    local operation_deadline=$((ai_operation_entry + timeout_seconds)) operation_exit=0 cleanup_exit=0 cleanup_status=not_started
+    run_inherited_ai_deadline "$operation_deadline" "$artifact_dir/result.stdout" "$artifact_dir/workflow.stderr" run_ai_session_workflow \
+        2> "$artifact_dir/watchdog.stderr" || operation_exit=$?
+    if [[ "$operation_exit" == 124 || "$operation_exit" == 130 || "$operation_exit" == 143 ]] ||
+       ! jq -es 'length == 1 and .[0].schema_version == 1' "$artifact_dir/result.stdout" >/dev/null; then
+        if [[ -f "$artifact_dir/session.started" ]]; then
+            if [[ -f "$artifact_dir/cleanup.status" && "$(cat "$artifact_dir/cleanup.status")" == confirmed ]]; then
+                cleanup_status=confirmed
+            else
+                run_inherited_ai_deadline "$((SECONDS + 2))" "$artifact_dir/cleanup.stdout" "$artifact_dir/cleanup.stderr" stop_owned_ai_session "$session_name" "$artifact_dir" \
+                    2> "$artifact_dir/cleanup-watchdog.stderr" || cleanup_exit=$?
+                if [[ "$cleanup_exit" -eq 0 ]]; then cleanup_status=confirmed;
+                elif [[ "$cleanup_exit" -eq 124 ]]; then cleanup_status=timeout; else cleanup_status=failed; fi
             fi
         fi
-
-        log_debug "Session $session_name still running (${elapsed}s/${timeout_seconds}s)"
-    done
-
-    local end_time
-    end_time=$(date +%s)
-    local duration=$((end_time - start_time))
-
-    # Clean up the session (fork, arosl: ru's agents work no beads, FORK.md)
-    if nhm_session_exists "$session_name"; then
-        nhm kill "$session_name" --force --no-beads >/dev/null 2>&1
-    fi
-
-    # Return results
-    if [[ "$status" == "completed" ]]; then
-        log_success "Session completed in ${duration}s"
-        printf '{"session":"%s","status":"success","duration_seconds":%d}\n' "$session_name" "$duration"
-        return 0
+        incomplete_ai_session_result "$operation_exit" "$cleanup_status" "$cleanup_exit" > "$artifact_dir/final.json" || return 2
+        operation_exit=1
     else
-        log_warn "Session timed out after ${duration}s"
-        printf '{"session":"%s","status":"timeout","duration_seconds":%d}\n' "$session_name" "$duration"
-        return 1
+        cp "$artifact_dir/result.stdout" "$artifact_dir/final.json" || return 2
     fi
+    local diagnostic
+    for diagnostic in "$artifact_dir"/*.stderr; do
+        [[ -f "$diagnostic" ]] && cat "$diagnostic" >&2
+    done
+    cat "$artifact_dir/final.json"
+    return "$operation_exit"
 }
 
 # Check if an ntm session is still running.
@@ -1557,7 +2837,9 @@ kill_ai_session() {
     fi
 
     if is_session_active "$session_name"; then
-        nhm kill "$session_name" --force --no-beads >/dev/null 2>&1
+        # ntm reports "Killed session ..." on stdout, which would corrupt a
+        # --json result; only the status matters here
+        nhm kill "$session_name" --force >/dev/null 2>&1
         return $?
     fi
     return 0
@@ -1779,10 +3061,10 @@ Now implement the migration plan. For each dependency:
    - Edit the manifest file (package.json, Cargo.toml, etc.)
    - Run the package manager's install/update command
 
-2. **Make code changes** (if needed from your analysis)
-   - Update import statements
-   - Fix deprecated API usage
-   - Add any new required configuration
+2. **Keep the update within its verified scope**
+   - Change only the requested manifest requirement and lockfile resolution
+   - Preserve other direct dependencies, source files, test commands and configuration
+   - Leave migrations requiring source changes for manual review
 
 3. **Run tests**
    \`\`\`bash
@@ -1791,14 +3073,14 @@ Now implement the migration plan. For each dependency:
 
 4. **If tests fail** (max $max_attempts attempts per dependency):
    - Read the error messages carefully
-   - Fix the issues in the code
+   - Fix only issues within the requested dependency manifest/lockfile update
    - Re-run tests
    - If still failing after $max_attempts attempts, revert this dependency and note it as blocked
 
 5. **Commit the change**
-   - One commit per dependency (or logical group)
+   - One commit for the single requested dependency
    - Format: \"chore(deps): update <package> from <old> to <new>\"
-   - Include any code changes in the same commit
+   - ru independently validates, installs and tests the final tree before retaining it
 
 ### Important Guidelines
 
@@ -1918,6 +3200,24 @@ cmd_ai_sync() {
         esac
     done
 
+    # Validate option values before checking external dependencies
+    if [[ ! "$timeout_seconds" =~ ^[1-9][0-9]*$ || ${#timeout_seconds} -gt 5 || "$timeout_seconds" -gt 86400 ]]; then
+        log_error "ai-sync: Invalid --timeout value: $timeout_seconds (expected integer 1..86400)"
+        return 4
+    fi
+
+    local agent_provider
+    case "$agent_type" in
+        claude|cc)       agent_provider="claude" ;;
+        codex|cod)       agent_provider="codex" ;;
+        gemini|gmi)      agent_provider="gemini" ;;
+        antigravity|agy) agent_provider="agy" ;;
+        *)
+            log_error "Unknown agent type: $agent_type (supported: claude, codex, gemini, antigravity)"
+            return 4
+            ;;
+    esac
+
     # Check dependencies
     if ! command -v nhm &>/dev/null; then
         log_error "ai-sync requires nhm (ntm's herdr counterpart) to be installed"
@@ -1925,9 +3225,8 @@ cmd_ai_sync() {
         return 3
     fi
 
-    if ! command -v claude &>/dev/null && [[ "$agent_type" == "claude" ]]; then
-        log_error "ai-sync with Claude requires claude-code to be installed"
-        log_error "Install from: https://github.com/anthropics/claude-code"
+    if ! command -v "$agent_provider" &>/dev/null; then
+        log_error "ai-sync requires $agent_provider CLI for agent type '$agent_type'"
         return 3
     fi
 
@@ -1937,7 +3236,12 @@ cmd_ai_sync() {
     local dirty_args=""
     [[ "$include_untracked" == "false" ]] && dirty_args="--no-untracked"
 
-    dirty_repos_output=$(get_dirty_repos $dirty_args)
+    local dirty_repos_rc=0
+    dirty_repos_output=$(get_dirty_repos $dirty_args) || dirty_repos_rc=$?
+    if [[ "$dirty_repos_rc" -gt 1 ]]; then
+        log_error "Could not complete the dirty-repository scan; ai-sync was not started"
+        return 3
+    fi
     if [[ -z "$dirty_repos_output" ]]; then
         log_success "All repositories are clean - nothing to sync"
         return 0
@@ -1945,27 +3249,30 @@ cmd_ai_sync() {
 
     # Convert to array
     local -a dirty_repos=()
+    local repo_dir_name repo_owner_name
     while IFS= read -r repo_path; do
         [[ -z "$repo_path" ]] && continue
+        repo_dir_name="${repo_path##*/}"
+        repo_owner_name="${repo_path%/*}"
+        repo_owner_name="${repo_owner_name##*/}/$repo_dir_name"
 
-        # Apply include filter
-        if [[ -n "$include_pattern" ]]; then
-            if [[ ! "$repo_path" == *"$include_pattern"* ]]; then
-                log_debug "Skipping (not matching include): $repo_path"
-                continue
-            fi
+        # Apply include filter (a glob matches the repo name, owner/repo or
+        # path; plain text matches anywhere in the path)
+        if [[ -n "$include_pattern" ]] &&
+            ! repo_matches_filter "$include_pattern" "$repo_path" "$repo_dir_name" "$repo_owner_name"; then
+            log_debug "Skipping (not matching include): $repo_path"
+            continue
         fi
 
         # Apply exclude filter
-        if [[ -n "$exclude_pattern" ]]; then
-            if [[ "$repo_path" == *"$exclude_pattern"* ]]; then
-                log_debug "Skipping (matching exclude): $repo_path"
-                continue
-            fi
+        if [[ -n "$exclude_pattern" ]] &&
+            repo_matches_filter "$exclude_pattern" "$repo_path" "$repo_dir_name" "$repo_owner_name"; then
+            log_debug "Skipping (matching exclude): $repo_path"
+            continue
         fi
 
         dirty_repos+=("$repo_path")
-    done <<< "$dirty_repos_output"
+    done < <(printf '%s\n' "$dirty_repos_output")
 
     if [[ ${#dirty_repos[@]} -eq 0 ]]; then
         log_success "No dirty repositories match the filters"
@@ -1993,7 +3300,7 @@ cmd_ai_sync() {
                 json_array+="{\"path\":\"$safe_path\",\"status\":\"pending\"}"
             done
             json_array+="]"
-            echo "$json_array"
+            printf '{"mode":"dry-run","total":%d,"succeeded":0,"failed":0,"repos":%s}\n' "${#dirty_repos[@]}" "$json_array"
         fi
         return 0
     fi
@@ -2025,19 +3332,20 @@ cmd_ai_sync() {
             continue
         fi
 
-        # Spawn AI session and wait
-        local session_result
-        session_result=$(spawn_ai_session "$repo_path" "$prompt_file" --timeout="$timeout_seconds" --agent="$agent_type")
-        local exit_code=$?
+        # The transport and work result must agree with the actual exit code.
+        local session_result exit_code=0 status=failed
+        local -a session_args=("--timeout=$timeout_seconds" "--agent=$agent_type" --preserve-requested-content)
+        if [[ "$no_push" == true ]]; then session_args+=(--no-push); else session_args+=(--push); fi
+        session_result=$(spawn_ai_session "$repo_path" "$prompt_file" "${session_args[@]}") || exit_code=$?
+        if validate_ai_session_result "$session_result" "$exit_code" "$repo_path"; then
+            status=$(run_with_input "$session_result" jq -r '.status') || status=failed
+        else
+            status=failed
+            [[ "$exit_code" -ne 0 ]] || exit_code=2
+            session_result=$(jq -cen --arg repo "$repo_path" --argjson exit_code "$exit_code" '{repo:$repo,status:"failed",exit_code:$exit_code,error:"Invalid or incomplete AI session result"}') || return 3
+        fi
 
-        # Clean up prompt file
-        rm -f "$prompt_file" 2>/dev/null
-
-        # Parse result
-        local status
-        status=$(echo "$session_result" | jq -r '.status // "unknown"' 2>/dev/null)
-
-        if [[ "$status" == "success" ]]; then
+        if [[ "$status" == "success" && "$exit_code" -eq 0 ]]; then
             log_success "Completed: $repo_name"
             ((succeeded++))
             results+=("$session_result")
@@ -2072,8 +3380,7 @@ cmd_ai_sync() {
 
 # Print ai-sync help
 _ai_sync_help() {
-    cat >&2 <<'EOF'
-Usage: ru ai-sync [OPTIONS]
+    printf '%s\n' 'Usage: ru ai-sync [OPTIONS]
 
 Automatically commit uncommitted changes across repositories using AI.
 
@@ -2082,35 +3389,339 @@ Options:
   --include=PAT   Only process repos with paths matching pattern
   --exclude=PAT   Skip repos with paths matching pattern
   --timeout=SEC   Per-repo timeout in seconds (default: 600)
-  --no-push       Commit changes but don't push to remote
-  --agent=TYPE    Agent type: claude (default), codex, gemini
+  --no-push       Commit changes but don'\''t push to remote
+  --agent=TYPE    Agent type: claude (default), codex, gemini, antigravity
   --no-untracked  Ignore untracked files when detecting dirty repos
 
 The AI agent will:
 1. Read AGENTS.md and README.md to understand each project
 2. Review all changes and group them logically
 3. Create detailed commit messages explaining the changes
-4. Push to the remote (unless --no-push specified)
+ru verifies the resulting commits and remaining files, then publishes the exact
+validated revision unless --no-push is specified. Idle alone is not completion.
+The timeout covers the entire session, inspection, and requested publication.
 
 Examples:
   ru ai-sync                        # Process all dirty repos
   ru ai-sync --dry-run              # Show what would be processed
   ru ai-sync --include=my-project   # Only process matching repos
   ru ai-sync --timeout=1200         # Allow 20 minutes per repo
-  ru ai-sync --no-push              # Commit but don't push
+  ru ai-sync --no-push              # Commit but don'\''t push
 
 Exit Codes:
   0  All repos processed successfully
   1  Some repos failed
   3  Missing dependencies (ntm, claude-code)
-  4  Invalid arguments
-EOF
+  4  Invalid arguments' >&2
 }
 
 #------------------------------------------------------------------------------
 # DEP-UPDATE SUBCOMMAND
 # Update dependencies across repos using AI-powered analysis and testing
 #------------------------------------------------------------------------------
+
+# Git routing overrides can select another repository even with an explicit
+# -C path, or publish to a namespace that ordinary receiver refs never observe.
+# Refuse their presence instead of silently changing the caller's selection.
+dep_update_git_environment_safe() {
+    local variable
+    for variable in GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE \
+        GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE; do
+        [[ "${!variable+x}" != x ]] || return 1
+    done
+}
+
+# Check the original checkout too: a clone omits ignored or ancestor workspaces.
+dep_update_go_workspace_safe() {
+    local repo="$1" workspace
+    [[ ! -e "$repo/go.work" && ! -L "$repo/go.work" ]] || return 1
+    [[ -z "${GOWORK:-}" || "$GOWORK" == off ]] || return 1
+    command -v go >/dev/null 2>&1 || return 1
+    workspace=$(cd "$repo" && GOTOOLCHAIN=local go env GOWORK) || return 1
+    [[ -z "$workspace" || "$workspace" == off ]]
+}
+
+dep_update_repo_matches() {
+    local path="$1" head="$2" ref="$3" root untracked state state_path
+    dep_update_git_environment_safe || return 1
+    root=$(git -C "$path" rev-parse --show-toplevel) || return 1
+    root=$(cd "$root" && pwd -P) || return 1
+    [[ "$root" == "$path" ]] || return 1
+    [[ "$(git -C "$path" rev-parse --verify HEAD)" == "$head" ]] || return 1
+    [[ "$(git -C "$path" symbolic-ref --quiet HEAD)" == "$ref" ]] || return 1
+    git -C "$path" diff --quiet --exit-code -- >/dev/null || return 1
+    git -C "$path" diff --cached --quiet --exit-code HEAD -- >/dev/null || return 1
+    untracked=$(git -C "$path" ls-files --others --exclude-standard) || return 1
+    [[ -z "$untracked" ]] || return 1
+    for state in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-merge rebase-apply; do
+        state_path=$(git -C "$path" rev-parse --git-path "$state") || return 1
+        [[ "$state_path" == /* ]] || state_path="$path/$state_path"
+        [[ ! -e "$state_path" ]] || return 1
+    done
+}
+
+# Materialize every selected manager's lock before running the required suites.
+dep_update_install_command() {
+    local manager managers install_command="" command
+    managers=$(run_with_input "$1" jq -er '(.validation_managers // [.manager]) | unique | .[]') || return 1
+    while IFS= read -r manager; do
+        case "$manager" in
+            npm) command='npm ci --ignore-scripts --no-audit --no-fund --include=dev --include=optional --include=peer --global=false --workspaces=false' ;;
+            cargo) command='cargo fetch --locked' ;;
+            go) command='go mod download' ;;
+            composer) command='composer install --no-interaction --no-scripts --no-plugins --no-progress' ;;
+            *) return 1 ;;
+        esac
+        [[ -z "$install_command" ]] || install_command+=' && '
+        install_command+="$command"
+    done < <(printf '%s\n' "$managers")
+    [[ -n "$install_command" ]] || return 1
+    printf '%s\n' "$install_command"
+}
+
+dep_update_clone_attempt() {
+    local source="$1" head="$2" ref="$3" destination="$4" identity value
+    dep_update_git_environment_safe || return 1
+    # Independent objects, index, refs and configuration. Do not share a worktree.
+    git -c protocol.file.allow=always clone --quiet --no-hardlinks --no-local --single-branch \
+        --branch "${ref#refs/heads/}" -- "$source" "$destination" || return 1
+    git -C "$destination" remote set-url origin 'ru-publication-disabled://attempt' || return 1
+    git -C "$destination" remote set-url --push origin 'ru-publication-disabled://attempt' || return 1
+    for identity in user.name user.email; do
+        if value=$(git -C "$source" config --get "$identity"); then
+            git -C "$destination" config "$identity" "$value" || return 1
+        fi
+    done
+    dep_update_repo_matches "$destination" "$head" "$ref"
+}
+
+# Only the single host-created, tested candidate may advance the original branch.
+# Fast-forward merge preserves unrelated work; never reset or clean the source.
+dep_update_promote_candidate() {
+    local repo="$1" before="$2" ref="$3" candidate_repo="$4" candidate="$5"
+    dep_update_repo_matches "$repo" "$before" "$ref" || return 1
+    [[ "$(git -C "$candidate_repo" rev-parse "$candidate^@")" == "$before" ]] || return 1
+    git -c protocol.file.allow=always -C "$repo" fetch --quiet --no-tags --no-write-fetch-head \
+        "$candidate_repo" "$candidate" || return 1
+    dep_update_repo_matches "$repo" "$before" "$ref" || return 1
+    git -c merge.autoStash=false -C "$repo" merge --ff-only --no-edit "$candidate" || return 1
+    dep_update_repo_matches "$repo" "$candidate" "$ref"
+}
+
+# One isolated attempt and authoritative receipt per request. All expensive
+# operations consume the remaining original repository deadline. Failed attempts
+# remain available for inspection and cannot enter the original branch/history.
+run_dep_update_transactions() {
+    (
+    local repo="$1" plan="$2" test_command="$3" timeout_seconds="$4" agent="$5" no_push="$6" max_attempts="$7"
+    local started=$SECONDS deadline count requests evidence head ref initial_head common lock target=null
+    local status=success result_exit=0 publication=not_requested error="" error_code=repository_preflight_failed records='[]' updated_count=0
+    local request ordinal=0 attempt candidate_repo prompt single_plan session session_exit remaining candidate record dep_status operation_exit
+    if [[ ! "$timeout_seconds" =~ ^[1-9][0-9]*$ || ${#timeout_seconds} -gt 5 || "$timeout_seconds" -gt 86400 ||
+          ! "$max_attempts" =~ ^[1-9][0-9]*$ || ${#max_attempts} -gt 3 || "$max_attempts" -gt 100 ||
+          ! "$test_command" =~ [^[:space:]] || ( "$no_push" != true && "$no_push" != false ) ]]; then
+        jq -cn --arg repo "$repo" '{repo:$repo,status:"failed",exit_code:4,error:"Invalid dependency transaction options",deps_updated:0,dependencies:[]}'
+        return 4
+    fi
+    deadline=$((started + timeout_seconds))
+    if ! requests=$(run_with_input "$plan" jq -cse '
+        if length != 1 then error("Expected one plan") else .[0] end |
+        . as $plan | [.results[] | .manager as $manager | .outdated[] | . + {manager:$manager}] |
+        if length == $plan.total_outdated and length > 0 and all(.[];
+            (.manager | type == "string" and length > 0) and
+            (.name | type == "string" and length > 0 and (test("[[:cntrl:]]") | not)) and
+            (.latest | type == "string" and length > 0) and (.current | type == "string" and length > 0))
+        then . else error("Invalid dependency requests") end |
+        (map(.manager) | unique) as $managers | map(. + {requested_version:.latest,validation_managers:$managers})'); then
+        jq -cn --arg repo "$repo" '{repo:$repo,status:"failed",exit_code:4,error:"Invalid dependency transaction plan",deps_updated:0,dependencies:[]}'
+        return 4
+    fi
+    count=$(run_with_input "$requests" jq 'length') || return 2
+    repo=$(cd "$repo" && pwd -P) || return 2
+    evidence=$(mktemp -d "${TMPDIR:-/tmp}/ru-dep-update.XXXXXX") || return 2
+    printf '%s\n' "$requests" > "$evidence/requests.json" || return 2
+    head=""; ref=""
+    if ! dep_update_git_environment_safe; then
+        error='Inherited Git routing overrides prevent repository ownership verification'
+        error_code=unsafe_git_environment
+    else
+        head=$(git -C "$repo" rev-parse --verify HEAD) || head=""
+        ref=$(git -C "$repo" symbolic-ref --quiet HEAD) || ref=""
+    fi
+    initial_head="$head"
+    if [[ -n "$error" ]]; then
+        : # Never inspect or mutate Git through an inherited routing override.
+    elif [[ -z "$head" || -z "$ref" ]] || ! dep_update_repo_matches "$repo" "$head" "$ref"; then
+        error='Dependency updates require the clean root of a repository on a branch, with no Git operation in progress'
+    elif ! common=$(git -C "$repo" rev-parse --git-common-dir); then
+        error='Cannot inspect repository ownership'
+    else
+        [[ "$common" == /* ]] || common="$repo/$common"
+        lock="$common/ru-dep-update.lock"
+        if ! mkdir "$lock"; then
+            error='Another dependency update owns this repository, or its ownership lock needs inspection'
+        else
+            # Remove only the empty lock acquired by this process; never steal.
+            trap 'rmdir "$lock" 2>/dev/null || true' EXIT
+        fi
+    fi
+    if [[ -z "$error" ]] && run_with_input "$requests" jq -e 'any(.[]; .manager == "go")' >/dev/null; then
+        operation_exit=0
+        run_inherited_ai_deadline "$deadline" "$evidence/go-workspace.stdout" "$evidence/go-workspace.stderr" \
+            dep_update_go_workspace_safe "$repo" || operation_exit=$?
+        if [[ "$operation_exit" -ne 0 ]]; then
+            error='Go validation requires an available manager and a single owned module without an active workspace'
+            error_code=unsupported_update
+            if [[ "$operation_exit" -eq 124 ]]; then status=timeout; error_code=deadline_expired; fi
+        fi
+    fi
+    if [[ -z "$error" && "$no_push" == false ]] && ! target=$(get_commit_publication_target "$repo"); then
+        error='Requested publication has no valid destination'
+    fi
+    [[ "$no_push" == true ]] || publication=blocked
+    if [[ -n "$error" ]]; then
+        [[ "$status" == timeout ]] || status=failed
+        result_exit=1
+        records=$(run_with_input "$requests" jq -c --arg error "$error" --arg code "$error_code" \
+            'map(. + {status:"unverified",error_code:$code,error:$error,actual_version:null})') || return 2
+    else
+        while IFS= read -r request; do
+            ordinal=$((ordinal + 1))
+            attempt="$evidence/$ordinal"
+            mkdir "$attempt" || return 2
+            candidate_repo="$attempt/repository"
+            remaining=$((deadline - SECONDS))
+            if [[ "$remaining" -le 0 || "$status" == timeout ]]; then
+                status=timeout; result_exit=1
+                record=$(run_with_input "$request" jq -c '. + {status:"unverified",error_code:"deadline_expired",error:"Repository deadline expired before this update",actual_version:null}') || return 2
+                records=$(run_with_input "$records" jq -c --argjson record "$record" '. + [$record]') || return 2
+                continue
+            fi
+            if ! dep_update_repo_matches "$repo" "$head" "$ref" ||
+               { [[ "$no_push" == false ]] && [[ "$(get_commit_publication_target "$repo")" != "$target" ]]; }; then
+                status=failed; result_exit=1; error='Original repository or publication destination changed during dependency updates'
+                record=$(run_with_input "$request" jq -c --arg error "$error" '. + {status:"unverified",error_code:"repository_changed",error:$error,actual_version:null}') || return 2
+                records=$(run_with_input "$records" jq -c --argjson record "$record" '. + [$record]') || return 2
+                continue
+            fi
+            operation_exit=0
+            run_inherited_ai_deadline "$deadline" "$attempt/clone.stdout" "$attempt/clone.stderr" \
+                dep_update_clone_attempt "$repo" "$head" "$ref" "$candidate_repo" || operation_exit=$?
+            if [[ "$operation_exit" -ne 0 ]]; then
+                status=failed; result_exit=1
+                [[ "$operation_exit" -ne 124 ]] || status=timeout
+                record=$(run_with_input "$request" jq -c --argjson exit "$operation_exit" \
+                    '. + {status:"unverified",error_code:"clone_failed",error:"Isolated dependency repository could not be prepared",actual_version:null,exit_code:$exit}') || return 2
+                records=$(run_with_input "$records" jq -c --argjson record "$record" '. + [$record]') || return 2
+                continue
+            fi
+            single_plan=$(jq -cn --argjson request "$request" \
+                '{status:"ok",failed_managers:0,total_outdated:1,results:[{manager:$request.manager,status:"ok",outdated:[$request]}]}') || return 2
+            prompt=$(generate_depupdate_prompt_combined "$candidate_repo" "$single_plan" "$test_command" "--max-attempts=$max_attempts") || return 2
+            printf '%s\n\n%s\n' "$prompt" \
+                'This session owns exactly the single dependency listed above. Change only its manifest/lockfile requirements and necessary transitive lock entries. Do not change test commands, source files, other direct dependencies, Git configuration, branches, or publish anything. ru installs the locked packages, independently tests the candidate and retains one verified commit. Leave unsupported migrations for manual review.' > "$attempt/prompt.txt" || return 2
+            remaining=$((deadline - SECONDS))
+            session_exit=0
+            if [[ "$remaining" -le 0 ]]; then
+                status=timeout; result_exit=1
+                record=$(run_with_input "$request" jq -c '. + {status:"unverified",error_code:"deadline_expired",error:"Repository deadline expired before agent startup",actual_version:null}') || return 2
+                records=$(run_with_input "$records" jq -c --argjson record "$record" '. + [$record]') || return 2
+                continue
+            fi
+            session=$(spawn_ai_session "$candidate_repo" "$attempt/prompt.txt" "--timeout=$remaining" "--agent=$agent" \
+                --prefix=dep-update --no-push "--test-command=$test_command" "--dependency-request=$request") || session_exit=$?
+            printf '%s\n' "$session" > "$attempt/session.stdout" || return 2
+            if ! validate_ai_session_result "$session" "$session_exit" "$candidate_repo" "$test_command" "$request"; then
+                session=$(jq -cn --arg repo "$candidate_repo" \
+                    '{repo:$repo,status:"failed",error:"Invalid or incomplete dependency session result",dependency:{status:"unverified",error_code:"invalid_session_result"}}') || return 2
+                session_exit=1
+            fi
+            candidate=$(run_with_input "$session" jq -r '.dependency.verified_head // empty') || return 2
+            if [[ "$session_exit" -eq 0 ]] && run_with_input "$session" jq -e '.status == "success"' >/dev/null; then
+                operation_exit=0
+                if [[ "$no_push" == false && "$(get_commit_publication_target "$repo")" != "$target" ]]; then
+                    operation_exit=1
+                elif ! dep_update_repo_matches "$candidate_repo" "$candidate" "$ref"; then
+                    operation_exit=1
+                else
+                    run_inherited_ai_deadline "$deadline" "$attempt/promotion.stdout" "$attempt/promotion.stderr" \
+                        dep_update_promote_candidate "$repo" "$head" "$ref" "$candidate_repo" "$candidate" || operation_exit=$?
+                fi
+                if [[ "$operation_exit" -eq 0 ]]; then
+                    head="$candidate"
+                    updated_count=$((updated_count + 1))
+                    record=$(jq -cn --argjson request "$request" --argjson session "$session" --arg evidence "$attempt" \
+                        '$request + $session.dependency + {status:"updated",tests:$session.tests,commit:$session.work.after_head,evidence_dir:$evidence,publication:"pending"}') || return 2
+                else
+                    status=failed; result_exit=1; error='Validated dependency could not be promoted without changing repository ownership'
+                    [[ "$operation_exit" -ne 124 ]] || status=timeout
+                    record=$(jq -cn --argjson request "$request" --argjson session "$session" --arg evidence "$attempt" --arg error "$error" \
+                        '$request + $session.dependency + {status:"unverified",tests:$session.tests,error_code:"promotion_failed",error:$error,evidence_dir:$evidence}') || return 2
+                fi
+            else
+                dep_status=$(run_with_input "$session" jq -r '.dependency.status // "failed"') || return 2
+                if [[ "$dep_status" != skipped ]]; then
+                    result_exit=1
+                    [[ "$status" == timeout ]] || status=failed
+                fi
+                if run_with_input "$session" jq -e '.status == "timeout"' >/dev/null; then status=timeout; fi
+                if [[ "$dep_status" != skipped && "$dep_status" != unverified ]] &&
+                   run_with_input "$session" jq -e '.work.before_head != null and .work.after_head != null and .work.before_head != .work.after_head' >/dev/null; then
+                    dep_status=reverted
+                fi
+                case "$dep_status" in skipped|unverified|reverted) ;; *) dep_status=failed ;; esac
+                record=$(jq -cn --argjson request "$request" --argjson session "$session" --arg dep_status "$dep_status" --arg evidence "$attempt" --arg retained "$head" \
+                    '$request + ($session.dependency // {}) + {status:$dep_status,tests:($session.tests // null),error:($session.error // "Dependency update not completed"),error_code:($session.dependency.error_code // "update_failed"),actual_version:($session.dependency.actual_version // null),evidence_dir:$evidence,rollback:{status:"isolated",preserved_head:$retained}}') || return 2
+            fi
+            records=$(run_with_input "$records" jq -c --argjson record "$record" '. + [$record]') || return 2
+            printf '%s\n' "$records" > "$evidence/dependencies.json" || return 2
+        done < <(run_with_input "$requests" jq -c '.[]')
+    fi
+    if [[ "$updated_count" -gt 0 && "$no_push" == false && "$status" != timeout ]]; then
+        operation_exit=0
+        if ! dep_update_repo_matches "$repo" "$head" "$ref"; then
+            operation_exit=1
+        else
+            run_inherited_ai_deadline "$deadline" "$evidence/publication.stdout" "$evidence/publication.stderr" \
+                publish_ai_session_work "$repo" "$head" "$target" || operation_exit=$?
+        fi
+        if [[ "$operation_exit" -eq 0 ]]; then publication=success;
+        else
+            publication=failed; result_exit=1; error='Requested publication failed or is uncertain; verified local updates are retained'
+            [[ "$operation_exit" -ne 124 ]] || status=timeout
+        fi
+    fi
+    if [[ "$result_exit" -ne 0 && "$status" != timeout ]]; then
+        if [[ "$updated_count" -gt 0 ]]; then status=partial; else status=failed; fi
+    fi
+    [[ "$updated_count" -gt 0 ]] || publication=not_requested
+    if [[ "$result_exit" -ne 0 && -z "$error" ]]; then
+        error='One or more requested dependencies could not be updated and verified; inspect individual receipts'
+    fi
+    local observed_head="" observed_ref="" final_state_verified=false
+    if dep_update_git_environment_safe; then
+        observed_head=$(git -C "$repo" rev-parse --verify HEAD) || observed_head=""
+        observed_ref=$(git -C "$repo" symbolic-ref --quiet HEAD) || observed_ref=""
+    fi
+    if dep_update_repo_matches "$repo" "$head" "$ref"; then final_state_verified=true;
+    elif [[ "$result_exit" -eq 0 ]]; then
+        status=failed; result_exit=1; error='Original repository changed after its last verified update'
+    fi
+    records=$(run_with_input "$records" jq -c --arg publication "$publication" \
+        'map(. + {before_version:(.before_version // null),actual_version:(.actual_version // null)} |
+            if .status == "updated" then .publication=$publication else . end)') || return 2
+    jq -cn --arg repo "$repo" --arg status "$status" --arg error "$error" --arg evidence "$evidence" \
+        --arg before "$initial_head" --arg after "$observed_head" --arg ref "$observed_ref" --arg retained "$head" --arg publication "$publication" \
+        --argjson final_state_verified "$final_state_verified" \
+        --argjson exit_code "$result_exit" --argjson count "$count" --argjson updated "$updated_count" --argjson records "$records" \
+        --argjson no_push "$no_push" --argjson duration "$((SECONDS - started))" \
+        '{repo:$repo,status:$status,error:$error,exit_code:$exit_code,deps_outdated_before:$count,deps_updated:$updated,dependencies:$records,
+          before_head:$before,after_head:$after,ref:$ref,last_verified_head:$retained,final_state_verified:$final_state_verified,
+          publication:{no_push:$no_push,status:$publication},duration_seconds:$duration,evidence_dir:$evidence}' > "$evidence/result.json" || return 2
+    cat "$evidence/result.json"
+    return "$result_exit"
+    )
+}
 
 # cmd_dep_update - Main entry point for dep-update subcommand
 # Usage: ru dep-update [OPTIONS]
@@ -2131,6 +3742,7 @@ cmd_dep_update() {
     local exclude_pattern=""
     local include_major="false"
     local custom_test_cmd=""
+    local custom_test_cmd_set=false
     local max_fix_attempts=5
     local no_push="false"
     local single_repo=""
@@ -2162,6 +3774,7 @@ cmd_dep_update() {
                 ;;
             --test-cmd=*)
                 custom_test_cmd="${arg#*=}"
+                custom_test_cmd_set=true
                 ;;
             --max-fix-attempts=*)
                 max_fix_attempts="${arg#*=}"
@@ -2186,38 +3799,50 @@ cmd_dep_update() {
         esac
     done
 
+    # Validate option values before checking external dependencies
+    if [[ ! "$timeout_seconds" =~ ^[1-9][0-9]*$ || ${#timeout_seconds} -gt 5 || "$timeout_seconds" -gt 86400 ]]; then
+        log_error "dep-update: Invalid --timeout value: $timeout_seconds (expected integer 1..86400)"
+        return 4
+    fi
+    if [[ ! "$max_fix_attempts" =~ ^[1-9][0-9]*$ || ${#max_fix_attempts} -gt 3 || "$max_fix_attempts" -gt 100 ]]; then
+        log_error "dep-update: Invalid --max-fix-attempts value: $max_fix_attempts (expected integer 1..100)"
+        return 4
+    fi
+    local agent_provider
+    case "$agent_type" in
+        claude|cc)       agent_provider="claude" ;;
+        codex|cod)       agent_provider="codex" ;;
+        gemini|gmi)      agent_provider="gemini" ;;
+        antigravity|agy) agent_provider="agy" ;;
+        *)
+            log_error "Unknown agent type: $agent_type (supported: claude, codex, gemini, antigravity)"
+            return 4
+            ;;
+    esac
+
     # Check dependencies
+    if ! command -v jq &>/dev/null; then
+        log_error "dep-update requires jq for dependency scanning"
+        return 3
+    fi
+
     if ! command -v nhm &>/dev/null; then
         log_error "dep-update requires nhm (ntm's herdr counterpart)"
         log_error "Install from: https://github.com/arosl/nhm"
         return 3
     fi
 
-    case "$agent_type" in
-        claude)
-            if ! command -v claude &>/dev/null; then
-                log_error "dep-update requires claude-code for agent type 'claude'"
-                log_error "Install from: https://github.com/anthropics/claude-code"
-                return 3
-            fi
-            ;;
-        codex)
-            if ! command -v codex &>/dev/null; then
-                log_error "dep-update requires codex for agent type 'codex'"
-                return 3
-            fi
-            ;;
-        gemini)
-            if ! command -v gemini &>/dev/null; then
-                log_error "dep-update requires gemini CLI for agent type 'gemini'"
-                return 3
-            fi
-            ;;
-        *)
-            log_error "Unknown agent type: $agent_type (supported: claude, codex, gemini)"
-            return 4
-            ;;
-    esac
+    if ! command -v "$agent_provider" &>/dev/null; then
+        log_error "dep-update requires $agent_provider CLI for agent type '$agent_type'"
+        return 3
+    fi
+
+    # Process each repo
+    local processed=0
+    local updated=0
+    local failed=0
+    local skipped=0
+    local -a results=()
 
     # Build list of repos to process
     local -a repos_to_process=()
@@ -2228,84 +3853,144 @@ cmd_dep_update() {
         fi
         repos_to_process+=("$single_repo")
     else
-        # Get all configured repos
-        local repo_list
-        repo_list=$(_list_local_repos 2>/dev/null) || repo_list=""
-        if [[ -z "$repo_list" ]]; then
+        # Resolve configured repos the same way list and ai-sync do. A
+        # configured repo that cannot be processed is counted as skipped
+        # with its reason, never reported as missing configuration.
+        local configured_repos
+        if ! configured_repos=$(get_all_repos); then
+            log_error "Could not read configured repositories; dependency update was not started"
+            return 3
+        fi
+        local -a configured_specs=()
+        local spec
+        while IFS= read -r spec; do
+            [[ -n "$spec" ]] && configured_specs+=("$spec")
+        done < <(printf '%s\n' "$configured_repos")
+        if [[ ${#configured_specs[@]} -eq 0 ]]; then
             log_warn "No repositories configured. Run 'ru add <repo>' first."
             return 0
         fi
-        while IFS= read -r repo; do
-            [[ -n "$repo" && -d "$repo" ]] && repos_to_process+=("$repo")
-        done <<< "$repo_list"
+        local url branch custom_name local_path repo_id skip_reason
+        for spec in "${configured_specs[@]}"; do
+            skip_reason=""
+            if ! resolve_repo_spec "$spec" "$PROJECTS_DIR" "$LAYOUT" url branch custom_name local_path repo_id; then
+                skip_reason="cannot resolve repo spec"
+                local_path="$spec"
+            elif [[ ! -d "$local_path" ]]; then
+                skip_reason="not cloned locally"
+            elif [[ ! -d "$local_path/.git" && ! -f "$local_path/.git" ]]; then
+                skip_reason="not a git repository"
+            fi
+            if [[ -n "$skip_reason" ]]; then
+                log_info "Skipping $local_path: $skip_reason"
+                ((skipped++))
+                results+=("$(_dep_update_skipped_json "$local_path" "$skip_reason")")
+                continue
+            fi
+            repos_to_process+=("$local_path")
+        done
     fi
 
     if [[ ${#repos_to_process[@]} -eq 0 ]]; then
         log_info "No repositories to process"
-        return 0
     fi
 
-    # Process each repo
-    local processed=0
-    local updated=0
-    local failed=0
-    local skipped=0
-    local -a results=()
-
-    for repo_path in "${repos_to_process[@]}"; do
+    # Use ${arr[@]+"${arr[@]}"} pattern for Bash 4.0-4.3 empty array safety
+    local repo_path
+    for repo_path in ${repos_to_process[@]+"${repos_to_process[@]}"}; do
         local repo_name
         repo_name=$(basename "$repo_path")
 
         # Detect package managers in this repo
-        local managers_json
-        managers_json=$(detect_package_managers "$repo_path")
-        local managers_array
-        managers_array=$(echo "$managers_json" | jq -r '.managers // []' 2>/dev/null)
-        if [[ -z "$managers_array" || "$managers_array" == "[]" ]]; then
+        local managers_json detection_rc=0 managers_array
+        managers_json=$(detect_package_managers "$repo_path") || detection_rc=$?
+        if [[ "$detection_rc" -gt 1 ]] || ! managers_array=$(printf '%s\n' "$managers_json" | jq -cse '
+            if length == 1 then .[0] else error("Expected one detection result") end |
+            if type == "object" and .error == null and (.managers | type == "array")
+                and all(.managers[]; type == "string" and length > 0)
+            then .managers else error("Invalid manager detection result") end
+        '); then
+            log_error "Could not detect package managers in $repo_name"
+            ((failed++))
+            results+=("$(jq -cn --arg repo "$repo_path" '{repo:$repo,status:"failed",error:"Package manager detection failed"}')")
+            continue
+        fi
+        if [[ "$managers_array" == "[]" ]]; then
             log_debug "No package managers found in $repo_name, skipping"
             ((skipped++))
+            results+=("$(_dep_update_skipped_json "$repo_path" "no supported package manager")")
             continue
         fi
 
         # Filter by manager if specified
         if [[ -n "$manager_filter" ]]; then
-            if ! echo "$managers_json" | jq -e ".managers[] | select(. == \"$manager_filter\")" &>/dev/null; then
+            if ! printf '%s\n' "$managers_array" | jq -e --arg manager "$manager_filter" 'index($manager) != null' >/dev/null; then
                 log_debug "Repo $repo_name does not use manager '$manager_filter', skipping"
                 ((skipped++))
+                results+=("$(_dep_update_skipped_json "$repo_path" "does not use manager $manager_filter")")
                 continue
             fi
         fi
 
         # Check for outdated dependencies
-        local outdated_json
-        outdated_json=$(check_outdated_deps "$repo_path" "$manager_filter")
-        local total_outdated
-        total_outdated=$(echo "$outdated_json" | jq -r '.total_outdated // 0')
+        local outdated_json scan_rc=0 total_outdated
+        outdated_json=$(check_outdated_deps "$repo_path" "$manager_filter") || scan_rc=$?
+        # Stream JSON concurrently with its consumer; some Bash/macOS
+        # here-string writes can block before jq begins reading.
+        if [[ "$scan_rc" -gt 1 ]] || ! total_outdated=$(printf '%s\n' "$outdated_json" | jq -rse --argjson rc "$scan_rc" '
+            if length == 1 then .[0] else error("Expected one scan result") end |
+            if .status == "ok" and .failed_managers == 0 and (.results | type == "array")
+                and (.total_outdated | type == "number" and . >= 0 and . == floor)
+                and (($rc == 0) == (.total_outdated > 0))
+            then .total_outdated else error("Failed or invalid dependency scan") end
+        '); then
+            log_error "Dependency scan failed for $repo_name; no update session started"
+            ((failed++))
+            # Preserve typed per-manager details when the result is valid JSON.
+            local scan_details
+            scan_details=$(printf '%s\n' "$outdated_json" | jq -cs 'if length == 1 then .[0] else null end') || scan_details=null
+            results+=("$(jq -cn --arg repo "$repo_path" --argjson scan "$scan_details" \
+                '{repo:$repo,status:"failed",error:"Dependency scan failed",scan:$scan}')")
+            continue
+        fi
 
         if [[ "$total_outdated" -eq 0 ]]; then
             log_debug "No outdated dependencies in $repo_name"
             ((skipped++))
+            results+=("$(_dep_update_skipped_json "$repo_path" "no outdated dependencies")")
             continue
         fi
 
         # Filter by include/exclude patterns (on package names)
         if [[ -n "$include_pattern" || -n "$exclude_pattern" ]]; then
-            outdated_json=$(_filter_outdated_deps "$outdated_json" "$include_pattern" "$exclude_pattern")
+            if ! outdated_json=$(_filter_outdated_deps "$outdated_json" "$include_pattern" "$exclude_pattern"); then
+                log_error "Invalid dependency filter for $repo_name; no update session started"
+                ((failed++))
+                results+=("$(jq -cn --arg repo "$repo_path" '{repo:$repo,status:"failed",error:"Dependency filtering failed"}')")
+                continue
+            fi
             total_outdated=$(echo "$outdated_json" | jq -r '.total_outdated // 0')
             if [[ "$total_outdated" -eq 0 ]]; then
                 log_debug "No matching dependencies after filtering in $repo_name"
                 ((skipped++))
+                results+=("$(_dep_update_skipped_json "$repo_path" "no dependencies match include/exclude filters")")
                 continue
             fi
         fi
 
         # Filter out major updates unless --major specified
         if [[ "$include_major" != "true" ]]; then
-            outdated_json=$(_filter_major_updates "$outdated_json")
+            if ! outdated_json=$(_filter_major_updates "$outdated_json"); then
+                log_error "Could not classify dependency versions in $repo_name; review them explicitly with --major"
+                ((failed++))
+                results+=("$(jq -cn --arg repo "$repo_path" '{repo:$repo,status:"failed",error:"Dependency version classification failed"}')")
+                continue
+            fi
             total_outdated=$(echo "$outdated_json" | jq -r '.total_outdated // 0')
             if [[ "$total_outdated" -eq 0 ]]; then
                 log_debug "No non-major updates in $repo_name (use --major to include)"
                 ((skipped++))
+                results+=("$(_dep_update_skipped_json "$repo_path" "only major updates available (use --major)")")
                 continue
             fi
         fi
@@ -2314,109 +3999,88 @@ cmd_dep_update() {
         log_info "Processing $repo_name: $total_outdated outdated dependencies"
 
         if [[ "$dry_run" == "true" ]]; then
-            echo "Would update $total_outdated deps in: $repo_path"
+            printf 'Would update %s deps in: %s\n' "$total_outdated" "$repo_path" >&2
             echo "$outdated_json" | jq -r '
                 .results // [] | .[] |
                 "\(.manager):" as $mgr |
                 .outdated // [] | .[] |
-                "  \($mgr) \(.name): \(.current) -> \(.latest)"
-            ' 2>/dev/null || true
+                "  \($mgr) \(if .crate_name then "[\(.crate_name)] " else "" end)\(.name): \(.current) -> \(.latest)"
+            ' >&2 || true
+            results+=("$(jq -cen --arg repo "$repo_path" --argjson deps "$outdated_json" '{repo:$repo,status:"pending",outdated:$deps}')")
             continue
         fi
-
-        # Fetch changelogs for outdated deps
-        log_info "Fetching changelogs for $repo_name..."
-        local changelog_text=""
-        changelog_text=$(_fetch_changelogs_for_outdated "$outdated_json")
 
         # Detect or use custom test command
-        local test_cmd
-        if [[ -n "$custom_test_cmd" ]]; then
+        local test_cmd="" test_detection_rc=0
+        if [[ "$custom_test_cmd_set" == true ]]; then
             test_cmd="$custom_test_cmd"
         else
-            test_cmd=$(detect_test_command "$repo_path")
+            test_cmd=$(detect_dep_update_test_command "$repo_path" "$outdated_json") || test_detection_rc=$?
         fi
-        if [[ -z "$test_cmd" ]]; then
-            log_warn "No test command detected for $repo_name, tests will be skipped"
-            test_cmd="echo 'No tests configured'"
-        fi
-
-        # Generate the combined prompt
-        local prompt
-        prompt=$(generate_depupdate_prompt_combined \
-            "$repo_path" \
-            "$outdated_json" \
-            "$test_cmd" \
-            "--changelog=$changelog_text" \
-            "--max-attempts=$max_fix_attempts")
-
-        # Write prompt to temp file
-        local prompt_file
-        prompt_file=$(write_prompt_to_file "$prompt")
-        if [[ -z "$prompt_file" || ! -f "$prompt_file" ]]; then
-            log_error "Failed to create prompt file for $repo_name"
+        if [[ "$test_detection_rc" -ne 0 || ! "$test_cmd" =~ [^[:space:]] ]]; then
+            log_error "No test command available for $repo_name; provide --test-cmd before updating dependencies"
             ((failed++))
+            results+=("$(jq -cn --arg repo "$repo_path" --argjson detection_exit "$test_detection_rc" \
+                '{repo:$repo,status:"failed",error_code:"test_command_unavailable",
+                  error:"No successfully detected or explicit nonempty test command",test_detection_exit:$detection_exit}')")
             continue
         fi
 
-        # Spawn AI session
-        log_info "Spawning AI session for $repo_name..."
-        local session_result
-        session_result=$(spawn_ai_session "$repo_path" "$prompt_file" \
-            "--timeout=$timeout_seconds" \
-            "--agent=$agent_type" \
-            "--prefix=dep-update")
-
-        # Clean up prompt file
-        rm -f "$prompt_file" 2>/dev/null
-
-        # Parse result
-        local status
-        status=$(echo "$session_result" | jq -r '.status // "unknown"')
+        # Verify each dependency and its intermediate tests before promotion.
+        log_info "Updating dependencies individually in $repo_name..."
+        local session_result session_exit=0 status=failed
+        session_result=$(run_dep_update_transactions "$repo_path" "$outdated_json" "$test_cmd" \
+            "$timeout_seconds" "$agent_type" "$no_push" "$max_fix_attempts") || session_exit=$?
+        if run_with_input "$session_result" jq -es --argjson exit_code "$session_exit" \
+            'length == 1 and (.[0] | .exit_code == $exit_code and
+                (.dependencies | type == "array") and (.deps_updated | type == "number" and . >= 0) and
+                .deps_updated == ([.dependencies[] | select(.status == "updated")] | length) and
+                (if .status == "success" then $exit_code == 0 else $exit_code != 0 end))' >/dev/null; then
+            status=$(printf '%s\n' "$session_result" | jq -r '.status') || status=failed
+        else
+            [[ "$session_exit" -ne 0 ]] || session_exit=2
+            session_result=$(jq -cen --arg repo "$repo_path" --argjson exit_code "$session_exit" \
+                '{repo:$repo,status:"failed",exit_code:$exit_code,error:"Invalid or incomplete dependency transaction result",deps_updated:0,dependencies:[]}') || return 3
+        fi
 
         case "$status" in
-            completed|idle)
-                log_success "Successfully updated dependencies in $repo_name"
-                ((updated++))
-                results+=("$(jq -n --arg repo "$repo_path" --argjson deps "$total_outdated" \
-                    '{repo: $repo, status: "success", deps_updated: $deps}')")
-
-                # Push if not --no-push
-                if [[ "$no_push" != "true" ]]; then
-                    log_info "Pushing changes for $repo_name..."
-                    if ! git -C "$repo_path" push 2>/dev/null; then
-                        log_warn "Failed to push $repo_name (changes are committed locally)"
-                    fi
+            success)
+                if run_with_input "$session_result" jq -e '.deps_updated > 0' >/dev/null; then
+                    log_success "Successfully updated dependencies in $repo_name"
+                    ((updated++))
+                else
+                    log_info "No dependency version changes were needed in $repo_name"
+                    ((skipped++))
                 fi
+                results+=("$session_result")
                 ;;
             timeout)
                 log_warn "Timeout while updating $repo_name"
                 ((failed++))
-                results+=("$(jq -n --arg repo "$repo_path" '{repo: $repo, status: "timeout"}')")
+                results+=("$session_result")
                 ;;
             error|*)
                 local error_msg
                 error_msg=$(echo "$session_result" | jq -r '.error // "Unknown error"')
                 log_error "Failed to update $repo_name: $error_msg"
                 ((failed++))
-                results+=("$(jq -n --arg repo "$repo_path" --arg err "$error_msg" \
-                    '{repo: $repo, status: "error", error: $err}')")
+                results+=("$session_result")
                 ;;
         esac
     done
 
     # Print summary
-    echo ""
+    printf '\n' >&2
     log_info "=== dep-update Summary ==="
     log_info "Processed: $processed repos"
     log_info "Updated:   $updated repos"
     log_info "Failed:    $failed repos"
-    log_info "Skipped:   $skipped repos (no outdated deps or filtered out)"
+    log_info "Skipped:   $skipped repos (not cloned, no outdated deps, or filtered out)"
 
     # JSON output if requested
     if [[ "$JSON_OUTPUT" == "true" ]]; then
         local results_json
-        results_json=$(printf '%s\n' "${results[@]}" | jq -s '.')
+        results_json=$(printf '%s\n' ${results[@]+"${results[@]}"} | jq -s '.')
         jq -n \
             --argjson results "$results_json" \
             --arg processed "$processed" \
@@ -2431,6 +4095,12 @@ cmd_dep_update() {
         return 1
     fi
     return 0
+}
+
+# Build the JSON result record for a repo that dep-update skipped.
+# Usage: _dep_update_skipped_json <repo_path> <reason>
+_dep_update_skipped_json() {
+    jq -cn --arg repo "$1" --arg reason "$2" '{repo:$repo,status:"skipped",reason:$reason}'
 }
 
 # Filter outdated deps JSON by include/exclude patterns.
@@ -2453,7 +4123,7 @@ _filter_outdated_deps() {
             ))
         )) |
         .total_outdated = ([.results[].outdated | length] | add // 0)
-    ' 2>/dev/null) || filtered="$json"
+    ') || return 3
 
     echo "$filtered"
 }
@@ -2468,17 +4138,19 @@ _filter_major_updates() {
     local filtered
     filtered=$(echo "$json" | jq '
         def is_major_update:
-            (.current // "0") as $curr |
-            (.latest // "0") as $lat |
-            ($curr | split(".")[0] // "0") as $curr_major |
-            ($lat | split(".")[0] // "0") as $lat_major |
+            def major:
+                if type == "string" and test("^v?[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?(\\+[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?$")
+                then ltrimstr("v") | split(".")[0]
+                else error("Cannot classify non-semver dependency version") end;
+            (.current | major) as $curr_major |
+            (.latest | major) as $lat_major |
             $curr_major != $lat_major;
 
         .results = (.results // [] | map(
             .outdated = (.outdated // [] | map(select(is_major_update | not)))
         )) |
         .total_outdated = ([.results[].outdated | length] | add // 0)
-    ' 2>/dev/null) || filtered="$json"
+    ') || return 3
 
     echo "$filtered"
 }
@@ -2516,7 +4188,7 @@ $changelog
 "
             ((count++))
         fi
-    done <<< "$packages"
+    done < <(printf '%s\n' "$packages")
 
     if [[ -z "$changelog_text" ]]; then
         changelog_text="No changelogs could be fetched. Check package documentation manually."
@@ -2527,8 +4199,7 @@ $changelog
 
 # Print dep-update help
 _dep_update_help() {
-    cat >&2 <<'EOF'
-Usage: ru dep-update [OPTIONS]
+    printf '%s\n' 'Usage: ru dep-update [OPTIONS]
 
 Update dependencies across repositories using AI-powered analysis.
 
@@ -2540,9 +4211,9 @@ Options:
   --major               Include major version updates (default: skip major)
   --test-cmd=CMD        Custom test command (overrides auto-detection)
   --max-fix-attempts=N  Max fix iterations per dependency (default: 5)
-  --no-push             Commit changes but don't push to remote
+  --no-push             Commit changes but don'\''t push to remote
   --repo=PATH           Process single repo only (default: all repos)
-  --agent=TYPE          Agent type: claude (default), codex, gemini
+  --agent=TYPE          Agent type: claude (default), codex, gemini, antigravity
   --timeout=SEC         Per-repo timeout in seconds (default: 900)
 
 The AI agent will:
@@ -2551,7 +4222,7 @@ The AI agent will:
 3. Update each dependency one at a time
 4. Run tests after each update and fix failures
 5. Commit each successful update with descriptive message
-6. Roll back and report any dependencies that can't be updated
+6. Roll back and report any dependencies that can'\''t be updated
 
 Examples:
   ru dep-update                          # Update all deps in all repos
@@ -2559,15 +4230,14 @@ Examples:
   ru dep-update --repo=./my-project      # Update single repo
   ru dep-update --manager=npm            # Only npm packages
   ru dep-update --major                  # Include major version updates
-  ru dep-update --include='react|vue'    # Only update matching packages
-  ru dep-update --exclude='typescript'   # Skip matching packages
+  ru dep-update --include='\''react|vue'\''    # Only update matching packages
+  ru dep-update --exclude='\''typescript'\''   # Skip matching packages
 
 Exit Codes:
   0  All updates successful
   1  Some dependencies failed to update
   3  Missing dependencies (ntm, claude-code)
-  4  Invalid arguments
-EOF
+  4  Invalid arguments' >&2
 }
 
 #------------------------------------------------------------------------------
@@ -2599,25 +4269,27 @@ declare -a AGENT_SWEEP_ALLOW_BINARY_PATTERNS_DEFAULT=(
 # AGENT-SWEEP PHASE PROMPTS
 # Default prompts for each phase of the agent-sweep workflow.
 # Each phase produces structured JSON output between markers.
+#
+# These are quoted literals, not heredocs, because they run on every
+# invocation. Bash writes a small heredoc whole into a pipe before reading it
+# back, and macOS shrinks new pipes to 512 bytes when kernel pipe memory runs
+# short, so a heredoc read here would hang every ru command on such a host.
 #------------------------------------------------------------------------------
 
 # Phase 1: Understanding - analyze the codebase and changes
 # Output markers: RU_UNDERSTANDING_JSON_BEGIN / RU_UNDERSTANDING_JSON_END
-read -r -d '' AGENT_SWEEP_PHASE1_PROMPT_DEFAULT << 'EOF_PHASE1'
-First read AGENTS.md (if present) and README.md (if present) carefully.
+AGENT_SWEEP_PHASE1_PROMPT_DEFAULT='First read AGENTS.md (if present) and README.md (if present) carefully.
 If a file is missing, explicitly note that and continue.
 Then use your investigation mode to understand the codebase architecture,
 entrypoints, conventions, and what the current changes appear to be.
 At the end, output a short structured summary as JSON between:
 RU_UNDERSTANDING_JSON_BEGIN
 { "summary": "...", "conventions": [...], "risks": [...], "notes": [...] }
-RU_UNDERSTANDING_JSON_END
-EOF_PHASE1
+RU_UNDERSTANDING_JSON_END'
 
 # Phase 2: Commit Plan - plan the commits without executing
 # Output markers: RU_COMMIT_PLAN_JSON_BEGIN / RU_COMMIT_PLAN_JSON_END
-read -r -d '' AGENT_SWEEP_PHASE2_PROMPT_DEFAULT << 'EOF_PHASE2'
-Now, based on your knowledge of the project, DO NOT run git commands.
+AGENT_SWEEP_PHASE2_PROMPT_DEFAULT='Now, based on your knowledge of the project, DO NOT run git commands.
 Instead, produce a COMMIT PLAN as JSON between these markers:
 RU_COMMIT_PLAN_JSON_BEGIN
 { ... }
@@ -2646,13 +4318,11 @@ Expected schema:
   ],
   "assumptions": ["No breaking changes detected"],
   "risks": ["Large diff in core module"]
-}
-EOF_PHASE2
+}'
 
 # Phase 3: Release Plan - plan any release actions without executing
 # Output markers: RU_RELEASE_PLAN_JSON_BEGIN / RU_RELEASE_PLAN_JSON_END
-read -r -d '' AGENT_SWEEP_PHASE3_PROMPT_DEFAULT << 'EOF_PHASE3'
-If a release is warranted based on the changes, DO NOT execute release commands.
+AGENT_SWEEP_PHASE3_PROMPT_DEFAULT='If a release is warranted based on the changes, DO NOT execute release commands.
 Produce a RELEASE PLAN as JSON between:
 RU_RELEASE_PLAN_JSON_BEGIN
 { ... }
@@ -2661,9 +4331,13 @@ RU_RELEASE_PLAN_JSON_END
 Include:
 - "version": proposed version (or null if no release needed)
 - "tag": proposed tag (or null)
-- "changelog_entry": text to add to CHANGELOG
-- "version_files": files to update with new version
-- "checks": actions to verify before release (tests/CI)
+- "changelog_entry": text to add to CHANGELOG (a "## " section naming the version)
+- "version_files": every tracked file that declares the version, with its exact old and new text
+- "checks": any of "tests", "lint", "secrets", "ci" (wait for GitHub Actions on the release commit)
+  and "checksums" (verify release assets against their published SHA-256 files)
+ru applies the version files and changelog entry in one commit, runs tests, lint and
+secrets on it, and publishes the tag only after they pass; ci and checksums are
+verified after publication.
 Use ultrathink.
 
 Expected schema:
@@ -2675,8 +4349,7 @@ Expected schema:
     {"path": "VERSION", "old": "1.1.0", "new": "1.2.0"}
   ],
   "checks": ["tests", "lint"]
-}
-EOF_PHASE3
+}'
 
 # Effective phase prompts (may be overridden by env vars or per-repo files)
 declare -g AGENT_SWEEP_PHASE1_PROMPT="${AGENT_SWEEP_PHASE1_PROMPT:-$AGENT_SWEEP_PHASE1_PROMPT_DEFAULT}"
@@ -2814,12 +4487,17 @@ capture_pane_output() {
 
 # Fork (arosl): an nhm session is a herdr workspace, not a tmux session.
 # Usage: nhm_session_exists session_name
-# Returns: 0 if nhm --robot-status lists the session
+# Returns: tmux has-session's codes: 0 if nhm --robot-status lists the
+# session, 1 if it lists no such session, 2 if it gives no session list
 nhm_session_exists() {
-    local session="${1:-}"
+    local session="${1:-}" status_json listed=0
     [[ -n "$session" ]] || return 1
-    nhm --robot-status 2>/dev/null | \
-        jq -e --arg s "$session" 'any(.sessions[]?; .name == $s)' >/dev/null 2>&1
+    status_json=$(nhm --robot-status 2>/dev/null) || return 2
+    run_with_input "$status_json" jq -e --arg s "$session" \
+        'if (.sessions | type) == "array" then any(.sessions[]; .name == $s) else error("no session list") end' \
+        >/dev/null 2>&1 || listed=$?
+    [[ "$listed" -le 1 ]] || return 2
+    return "$listed"
 }
 
 # Fork (arosl): print the last lines of a session's agent pane through
@@ -2884,6 +4562,104 @@ extract_all_plans() {
 # Validate commit plan before execution.
 # Args: $1=commit_plan_json, $2=repo_path
 # Returns: 0=valid, 1=blocked
+# Import one exact approved path into a private index. Explicit staged groups
+# use index blobs, preserving a different unstaged version of the same file.
+stage_commit_candidate_path() {
+    local repo_path="$1" index_file="$2" source="$3" path="$4"
+    case "$source" in
+        worktree)
+            GIT_INDEX_FILE="$index_file" git --literal-pathspecs -C "$repo_path" add -A -- "$path"
+            ;;
+        index)
+            local entries entry metadata
+            entries=$(mktemp "${TMPDIR:-/tmp}/ru-staged-path.XXXXXX") || return 1
+            git --literal-pathspecs -C "$repo_path" ls-files --stage -z -- "$path" > "$entries" || return 1
+            if [[ -s "$entries" ]]; then
+                while IFS= read -r -d '' entry; do
+                    metadata="${entry%%$'\t'*}"
+                    [[ "${metadata##* }" == 0 && "${entry#*$'\t'}" == "$path" ]] || return 1
+                done < "$entries"
+                GIT_INDEX_FILE="$index_file" git -C "$repo_path" update-index -z --index-info < "$entries"
+            elif git -C "$repo_path" cat-file -e "HEAD:$path" 2>/dev/null; then
+                GIT_INDEX_FILE="$index_file" git -C "$repo_path" update-index --force-remove -- "$path"
+            else
+                return 1
+            fi
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+# Build a complete candidate in a private Git index. No peer staging is read
+# into the candidate, and literal NUL-delimited paths preserve unusual names.
+prepare_commit_plan_index() {
+    local plan_json="$1" repo_path="$2" index_file="$3"
+    local head file source manifest="${index_file}.paths"
+    head=$(git -C "$repo_path" rev-parse --verify HEAD) || return 1
+    GIT_INDEX_FILE="$index_file" git -C "$repo_path" read-tree "$head" || return 1
+    if command -v jq >/dev/null 2>&1; then
+        printf '%s' "$plan_json" | jq -j '.commits[].files[] | ., "\u0000"' > "$manifest" || return 1
+        printf '%s' "$plan_json" | jq -j '.commits[] | (.source // "worktree") as $source | .files[] | $source, "\u0000", ., "\u0000"' > "$index_file.entries" || return 1
+    elif command -v python3 >/dev/null 2>&1; then
+        RU_COMMIT_PLAN_JSON="$plan_json" python3 - < <(printf '%s\n' 'import json, os, sys
+plan = json.loads(os.environ["RU_COMMIT_PLAN_JSON"])
+for commit in plan["commits"]:
+    for path in commit["files"]:
+        if not isinstance(path, str) or "\0" in path:
+            raise ValueError("Invalid candidate path")
+        sys.stdout.buffer.write(path.encode("utf-8") + b"\0")') > "$manifest" || return 1
+        RU_COMMIT_PLAN_JSON="$plan_json" python3 - < <(printf '%s\n' 'import json, os, sys
+plan = json.loads(os.environ["RU_COMMIT_PLAN_JSON"])
+for commit in plan["commits"]:
+    source = commit.get("source", "worktree")
+    if source not in ("worktree", "index"):
+        raise ValueError("Invalid candidate source")
+    for path in commit["files"]:
+        sys.stdout.buffer.write(source.encode("ascii") + b"\0" + path.encode("utf-8") + b"\0")') > "$index_file.entries" || return 1
+    else
+        return 1
+    fi
+    while IFS= read -r -d '' source && IFS= read -r -d '' file; do
+        file="${file#./}"
+        stage_commit_candidate_path "$repo_path" "$index_file" "$source" "$file" || return 1
+    done < "$index_file.entries"
+}
+
+# Check scanner protocol and process outcome without accepting coerced booleans.
+validate_secret_scan_result() {
+    local result="$1" rc="$2"
+    if command -v jq >/dev/null 2>&1; then
+        run_with_input "$result" jq -e -s --argjson rc "$rc" '
+            length == 1 and (.[0] | type == "object" and .ran == true and
+                (.ok | type == "boolean") and (.warning | type == "boolean") and
+                (.findings | type == "array" and all(type == "string")) and
+                (if $rc == 0 then .ok == true and .warning == false and (.findings | length) == 0
+                 elif $rc == 2 then .ok == false and .warning == true and (.findings | length) > 0
+                 else .ok == false and .warning == false end))
+        ' >/dev/null
+    elif command -v python3 >/dev/null 2>&1; then
+        RU_SECRET_RESULT="$result" python3 - "$rc" < <(printf '%s\n' 'import json, os, sys
+try:
+    report = json.loads(os.environ["RU_SECRET_RESULT"])
+    code = int(sys.argv[1])
+    valid = (isinstance(report, dict) and report.get("ran") is True
+             and type(report.get("ok")) is bool and type(report.get("warning")) is bool
+             and isinstance(report.get("findings"), list)
+             and all(isinstance(item, str) for item in report["findings"]))
+    if code == 0:
+        valid = valid and report["ok"] and not report["warning"] and not report["findings"]
+    elif code == 2:
+        valid = valid and not report["ok"] and report["warning"] and bool(report["findings"])
+    else:
+        valid = valid and not report["ok"] and not report["warning"]
+    sys.exit(0 if valid else 1)
+except (ValueError, KeyError, TypeError):
+    sys.exit(1)')
+    else
+        return 1
+    fi
+}
+
 validate_commit_plan() {
     local plan_json="$1"
     local repo_path="$2"
@@ -2908,6 +4684,13 @@ validate_commit_plan() {
     local commits_json push_flag
     commits_json=$(json_get_field "$plan_json" "commits" || echo "")
     push_flag=$(json_get_field "$plan_json" "push" || echo "")
+    if command -v jq >/dev/null 2>&1 && ! run_with_input "$plan_json" jq -e -s '
+        length == 1 and (.[0] | type == "object" and
+            (if has("push") then (.push | type == "boolean") else true end))
+    ' >/dev/null; then
+        VALIDATION_ERROR="Commit plan must be one object with a boolean push flag"
+        return 1
+    fi
 
     if [[ -z "$commits_json" || "$commits_json" == "null" ]]; then
         VALIDATION_ERROR="Missing or empty commits array in plan"
@@ -2929,21 +4712,29 @@ validate_commit_plan() {
                 VALIDATION_ERROR="Commit $commit_count has no message"
                 return 1
             fi
+            local commit_source
+            commit_source=$(run_with_input "$commit_json" jq -er 'if has("source") then .source | select(. == "worktree" or . == "index") else "worktree" end') || {
+                VALIDATION_ERROR="Commit $commit_count has an invalid file source"
+                return 1
+            }
 
-            if ! echo "$commit_json" | jq -e '.files | type == "array" and length > 0 and all(.[]; type == "string" and (gsub("^\\s+|\\s+$";"") | length > 0))' >/dev/null 2>&1; then
+            if ! echo "$commit_json" | jq -e '.files | type == "array" and length > 0 and all(.[]; type == "string" and length > 0 and index("\u0000") == null)' >/dev/null 2>&1; then
                 VALIDATION_ERROR="Commit $commit_count has no files"
                 return 1
             fi
 
-            local -a files=()
-            mapfile -t files < <(echo "$commit_json" | jq -r '.files[] | gsub("^\\s+|\\s+$";"")' 2>/dev/null)
-            if [[ ${#files[@]} -eq 0 ]]; then
+            local -a planned_files=()
+            local candidate_file
+            while IFS= read -r -d '' candidate_file; do
+                planned_files+=("$candidate_file")
+            done < <(printf '%s' "$commit_json" | jq -j '.files[] | ., "\u0000"')
+            if [[ ${#planned_files[@]} -eq 0 ]]; then
                 VALIDATION_ERROR="Commit $commit_count has no files"
                 return 1
             fi
 
             local file
-            for file in "${files[@]}"; do
+            for file in "${planned_files[@]}"; do
                 [[ -z "$file" ]] && continue
                 local normalized
                 normalized="${file#./}"
@@ -2968,79 +4759,65 @@ validate_commit_plan() {
                     return 1
                 fi
 
-                if [[ ! -e "$repo_path/$file" ]]; then
-                    VALIDATION_WARNINGS+=("File not found: $file (will be skipped)")
-                    continue
+                if [[ "$commit_source" == index ]]; then
+                    continue  # Exact index entry and policies are checked below.
                 fi
-
-                if [[ -f "$repo_path/$file" ]]; then
-                    if is_file_too_large "$repo_path/$file"; then
-                        local size_mb
-                        size_mb=$(get_file_size_mb "$repo_path/$file")
-                        VALIDATION_ERROR="File too large: $file (${size_mb}MB > ${AGENT_SWEEP_MAX_FILE_MB}MB limit)"
-                        return 1
-                    fi
-
-                    if is_binary_file "$repo_path/$file"; then
-                        if ! is_binary_allowed "$file"; then
-                            VALIDATION_ERROR="Binary file not allowed: $file"
-                            return 1
-                        fi
-                        VALIDATION_WARNINGS+=("Binary file included: $file (explicitly allowed)")
-                    fi
+                if [[ -d "$repo_path/$file" && ! -L "$repo_path/$file" ]]; then
+                    VALIDATION_ERROR="Directory path is not a planned file: $file"
+                    return 1
+                fi
+                if [[ ! -e "$repo_path/$file" && ! -L "$repo_path/$file" ]] &&
+                   ! git -C "$repo_path" cat-file -e "HEAD:$file" 2>/dev/null; then
+                    VALIDATION_ERROR="Planned file is missing and is not a tracked deletion: $file"
+                    return 1
                 fi
             done
         done < <(echo "$commits_json" | jq -c '.[]' 2>/dev/null)
     elif command -v python3 &>/dev/null; then
-        local parsed_lines
-        parsed_lines=$(PLAN_JSON="$plan_json" python3 - <<'PY'
-import json, os, sys
+        local parser_dir
+        parser_dir=$(mktemp -d "${TMPDIR:-/tmp}/ru-plan-parser.XXXXXX") || return 1
+        if ! RU_COMMIT_PLAN_JSON="$plan_json" python3 - < <(printf '%s\n' 'import json, os, sys
 
 try:
-    data = json.loads(os.environ.get("PLAN_JSON", ""))
-except Exception:
-    print("ERROR\tInvalid JSON structure in commit plan")
-    sys.exit(2)
-
-commits = data.get("commits")
-if not isinstance(commits, list) or len(commits) == 0:
-    print("ERROR\tMissing or empty commits array in plan")
-    sys.exit(2)
-
-print(f"COUNT\t{len(commits)}")
-for idx, commit in enumerate(commits, 1):
-    files = commit.get("files")
-    message = commit.get("message", "")
-    if not isinstance(files, list) or len(files) == 0:
-        print(f"ERROR\tCommit {idx} has no files")
-        sys.exit(2)
-    if not isinstance(message, str) or not message.strip():
-        print(f"ERROR\tCommit {idx} has no message")
-        sys.exit(2)
-    if not all(isinstance(f, str) and f.strip() for f in files):
-        print(f"ERROR\tCommit {idx} has invalid files")
-        sys.exit(2)
-    for f in files:
-        f = f.strip()
-        print(f"FILE\t{idx}\t{f}")
-PY
-)
-        local parse_status=$?
-        if [[ $parse_status -ne 0 ]]; then
-            local err_line
-            err_line=$(echo "$parsed_lines" | head -n1)
-            VALIDATION_ERROR="${err_line#ERROR	}"
+    data = json.loads(os.environ["RU_COMMIT_PLAN_JSON"])
+    if not isinstance(data, dict) or ("push" in data and type(data["push"]) is not bool):
+        raise ValueError("Commit plan must be one object with a boolean push flag")
+    commits = data.get("commits")
+    if not isinstance(commits, list) or not commits:
+        raise ValueError("Missing or empty commits array in plan")
+    records = [("COUNT", str(len(commits)), "")]
+    for idx, commit in enumerate(commits, 1):
+        if not isinstance(commit, dict):
+            raise ValueError(f"Commit {idx} must be an object")
+        message, files = commit.get("message"), commit.get("files")
+        source = commit.get("source", "worktree")
+        if source not in ("worktree", "index"):
+            raise ValueError(f"Commit {idx} has an invalid file source")
+        if not isinstance(message, str) or not message.strip():
+            raise ValueError(f"Commit {idx} has no message")
+        if (not isinstance(files, list) or not files
+                or not all(isinstance(path, str) and path and "\0" not in path for path in files)):
+            raise ValueError(f"Commit {idx} has invalid files")
+        records.extend(("INDEX_FILE" if source == "index" else "FILE", str(idx), path) for path in files)
+    for record in records:
+        for field in record:
+            sys.stdout.buffer.write(field.encode("utf-8") + b"\0")
+except (ValueError, KeyError, TypeError, UnicodeError) as error:
+    print(str(error), file=sys.stderr)
+    sys.exit(1)') > "$parser_dir/paths" 2> "$parser_dir/error"
+        then
+            VALIDATION_ERROR=$(cat "$parser_dir/error")
             [[ -z "$VALIDATION_ERROR" ]] && VALIDATION_ERROR="Invalid commit plan"
             return 1
         fi
 
-        local line
-        while IFS=$'\t' read -r kind idx file; do
+        local kind idx file
+        while IFS= read -r -d '' kind && IFS= read -r -d '' idx && IFS= read -r -d '' file; do
             case "$kind" in
                 COUNT)
                     commit_count="$idx"
                     ;;
-                FILE)
+                FILE|INDEX_FILE)
                     [[ -z "$file" ]] && continue
                     local normalized
                     normalized="${file#./}"
@@ -3065,30 +4842,21 @@ PY
                         return 1
                     fi
 
-                    if [[ ! -e "$repo_path/$file" ]]; then
-                        VALIDATION_WARNINGS+=("File not found: $file (will be skipped)")
-                        continue
+                    if [[ "$kind" == INDEX_FILE ]]; then
+                        continue  # Exact index entry and policies are checked below.
                     fi
-
-                    if [[ -f "$repo_path/$file" ]]; then
-                        if is_file_too_large "$repo_path/$file"; then
-                            local size_mb
-                            size_mb=$(get_file_size_mb "$repo_path/$file")
-                            VALIDATION_ERROR="File too large: $file (${size_mb}MB > ${AGENT_SWEEP_MAX_FILE_MB}MB limit)"
-                            return 1
-                        fi
-
-                        if is_binary_file "$repo_path/$file"; then
-                            if ! is_binary_allowed "$file"; then
-                                VALIDATION_ERROR="Binary file not allowed: $file"
-                                return 1
-                            fi
-                            VALIDATION_WARNINGS+=("Binary file included: $file (explicitly allowed)")
-                        fi
+                    if [[ -d "$repo_path/$file" && ! -L "$repo_path/$file" ]]; then
+                        VALIDATION_ERROR="Directory path is not a planned file: $file"
+                        return 1
+                    fi
+                    if [[ ! -e "$repo_path/$file" && ! -L "$repo_path/$file" ]] &&
+                       ! git -C "$repo_path" cat-file -e "HEAD:$file" 2>/dev/null; then
+                        VALIDATION_ERROR="Planned file is missing and is not a tracked deletion: $file"
+                        return 1
                     fi
                     ;;
             esac
-        done <<<"$parsed_lines"
+        done < "$parser_dir/paths"
     else
         VALIDATION_ERROR="Commit plan validation requires jq or python3"
         return 1
@@ -3100,11 +4868,47 @@ PY
         return 1
     fi
 
+    local validation_dir validation_index
+    validation_dir=$(mktemp -d "${TMPDIR:-/tmp}/ru-plan-validation.XXXXXX") || return 1
+    validation_index="$validation_dir/index"
+    COMMIT_PLAN_BASE_HEAD=$(git -C "$repo_path" rev-parse --verify HEAD) || return 1
+    if ! prepare_commit_plan_index "$plan_json" "$repo_path" "$validation_index"; then
+        VALIDATION_ERROR="Cannot materialize every planned file or deletion"
+        return 1
+    fi
+    COMMIT_PLAN_VALIDATED_TREE=$(GIT_INDEX_FILE="$validation_index" git -C "$repo_path" write-tree) || return 1
+    # Policies inspect exactly the blobs Git would commit, including clean
+    # filters and symlink contents, rather than a different worktree view.
+    if ! materialize_secret_candidate "$repo_path" "$validation_index" "$validation_dir/files"; then
+        VALIDATION_ERROR="Cannot inspect candidate file contents"
+        return 1
+    fi
+    local planned_path size_mb
+    while IFS= read -r -d '' planned_path; do
+        planned_path="${planned_path#./}"
+        [[ -f "$validation_dir/files/$planned_path" ]] || continue
+        if is_file_too_large "$validation_dir/files/$planned_path"; then
+            size_mb=$(get_file_size_mb "$validation_dir/files/$planned_path")
+            VALIDATION_ERROR="File too large: $planned_path (${size_mb}MB exceeds configured file size limit)"
+            return 1
+        fi
+        if is_binary_file "$validation_dir/files/$planned_path"; then
+            if ! is_binary_allowed "$planned_path"; then
+                VALIDATION_ERROR="Binary file not allowed: $planned_path"
+                return 1
+            fi
+            VALIDATION_WARNINGS+=("Binary file included: $planned_path (explicitly allowed)")
+        fi
+    done < "$validation_index.paths"
     local secret_mode="${AGENT_SWEEP_SECRET_SCAN:-warn}"
+    case "$secret_mode" in none|warn|block) ;; *) VALIDATION_ERROR="Invalid secret scan mode: $secret_mode"; return 1 ;; esac
     if [[ "$secret_mode" != "none" ]]; then
         local secret_result secret_exit
-        secret_result=$(run_secret_scan "$repo_path")
+        secret_result=$(run_secret_scan "$repo_path" candidate "$validation_index")
         secret_exit=$?
+        if ! validate_secret_scan_result "$secret_result" "$secret_exit"; then
+            secret_exit=3
+        fi
         if [[ $secret_exit -ne 0 ]]; then
             local findings="Secrets detected in changes"
             if command -v jq &>/dev/null; then
@@ -3117,12 +4921,19 @@ PY
                 [[ -n "$raw_findings" ]] && findings="$raw_findings"
             fi
 
-            if [[ "$secret_mode" == "block" && $secret_exit -eq 1 ]]; then
-                VALIDATION_ERROR="Secrets detected: $findings"
+            if [[ "$secret_mode" == "block" ]]; then
+                VALIDATION_ERROR="Secret scan did not pass: $findings"
                 return 1
             fi
             VALIDATION_WARNINGS+=("Secret scan warning: $findings")
         fi
+    fi
+
+    if ! prepare_commit_plan_index "$plan_json" "$repo_path" "$validation_dir/recheck" ||
+       [[ "$(git -C "$repo_path" rev-parse HEAD)" != "$COMMIT_PLAN_BASE_HEAD" ]] ||
+       [[ "$(GIT_INDEX_FILE="$validation_dir/recheck" git -C "$repo_path" write-tree)" != "$COMMIT_PLAN_VALIDATED_TREE" ]]; then
+        VALIDATION_ERROR="Candidate content changed during validation"
+        return 1
     fi
 
     local warn
@@ -3142,15 +4953,16 @@ PY
 #------------------------------------------------------------------------------
 
 # Stage files and create a commit.
-# Args: $1=repo_path, $2=commit_index, $3=message, $4...=files
+# Args: repo_path, commit_index, message, expected_head, approved_tree, full_plan, source, files...
 # Returns: 0=success, 1=failure
 commit_plan_stage_and_commit() {
     local repo_path="$1"
     local commit_index="$2"
     local message="$3"
-    shift 3
-    # shellcheck disable=SC2190  # False positive: -a is indexed array, not -A associative
-    local -a files=("$@")
+    local expected_head="$4" approved_tree="$5" full_plan="$6"
+    local commit_source="$7"
+    shift 7
+    local -a candidate_paths=("$@")
 
     if [[ -z "$repo_path" || ! -d "$repo_path" ]]; then
         log_error "Invalid repo path for commit execution"
@@ -3161,54 +4973,119 @@ commit_plan_stage_and_commit() {
         return 1
     fi
 
-    local staged_any=false
-    local file output exit_code
+    local candidate_dir candidate_index original_index original_fingerprint
+    local file output before_head expected_tree original_hooks hook
+    (
+    local owns_index_lock=false git_dir marker expected_ref
+    candidate_dir=$(mktemp -d "${TMPDIR:-/tmp}/ru-commit-candidate.XXXXXX") || return 1
+    candidate_index="$candidate_dir/index"
+    original_index=$(git -C "$repo_path" rev-parse --git-path index) || return 1
+    [[ "$original_index" == /* ]] || original_index="$repo_path/$original_index"
+    if ! (set -o noclobber; : > "$original_index.lock") 2>/dev/null; then
+        log_error "Git index is already owned by another operation"
+        return 1
+    fi
+    owns_index_lock=true
+    trap '[[ "$owns_index_lock" == true ]] && rm -f -- "$original_index.lock"' EXIT
+    git_dir=$(git -C "$repo_path" rev-parse --absolute-git-dir) || return 1
+    for marker in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-merge rebase-apply sequencer; do
+        if [[ -e "$git_dir/$marker" ]]; then
+            log_error "An existing Git operation owns this checkout; commit plan refused"
+            return 1
+        fi
+    done
+    original_fingerprint=missing
+    if [[ -f "$original_index" ]]; then
+        original_fingerprint=$(git hash-object "$original_index") || return 1
+    fi
+    before_head=$(git -C "$repo_path" rev-parse --verify HEAD) || return 1
+    expected_ref=$(git -C "$repo_path" symbolic-ref --quiet HEAD) || expected_ref=""
+    if [[ "$before_head" != "$expected_head" ]] ||
+       ! prepare_commit_plan_index "$full_plan" "$repo_path" "$candidate_dir/complete-index" ||
+       [[ "$(GIT_INDEX_FILE="$candidate_dir/complete-index" git -C "$repo_path" write-tree)" != "$approved_tree" ]]; then
+        log_error "Candidate content or HEAD changed since validation"
+        return 1
+    fi
+    # A planned path with existing partial staging needs the operator's
+    # decision. Unrelated staging is preserved by the isolated candidate.
+    if [[ "$commit_source" == worktree ]]; then
+        for file in "${candidate_paths[@]}"; do
+            if ! git --literal-pathspecs -C "$repo_path" diff --cached --quiet -- "$file" &&
+               ! git --literal-pathspecs -C "$repo_path" diff --quiet -- "$file"; then
+                log_error "Commit $commit_index conflicts with existing partial staging on a planned path"
+                return 1
+            fi
+        done
+    fi
+    GIT_INDEX_FILE="$candidate_index" git -C "$repo_path" read-tree "$before_head" || return 1
 
-    for file in "${files[@]}"; do
-        [[ -z "$file" ]] && continue
-
-        if [[ -d "$repo_path/$file" ]]; then
-            log_error "Commit $commit_index includes directory path: $file"
+    for file in "${candidate_paths[@]}"; do
+        if [[ -z "$file" ]]; then
+            log_error "Commit $commit_index includes an empty path"
             return 1
         fi
 
-        if [[ -e "$repo_path/$file" ]]; then
-            if output=$(git -C "$repo_path" add -A -- "$file" 2>&1); then
-                staged_any=true
-            else
-                exit_code=$?
-                log_error "Failed to stage $file for commit $commit_index: $output"
-                return "$exit_code"
-            fi
-            continue
+        file="${file#./}"
+        if ! output=$(stage_commit_candidate_path "$repo_path" "$candidate_index" "$commit_source" "$file" 2>&1); then
+            log_error "Cannot stage approved $commit_source path $file for commit $commit_index: $output"
+            return 1
         fi
-
-        if git -C "$repo_path" ls-files --error-unmatch -- "$file" >/dev/null 2>&1; then
-            if output=$(git -C "$repo_path" add -A -- "$file" 2>&1); then
-                staged_any=true
-            else
-                exit_code=$?
-                log_error "Failed to stage deletion for $file in commit $commit_index: $output"
-                return "$exit_code"
-            fi
-            continue
-        fi
-
-        log_warn "File not found, skipping: $file"
     done
 
-    if [[ "$staged_any" != "true" ]]; then
-        log_error "No files staged for commit $commit_index"
-        return 1
-    fi
-
-    if git -C "$repo_path" diff --cached --quiet 2>/dev/null; then
+    if GIT_INDEX_FILE="$candidate_index" git -C "$repo_path" diff --cached --quiet; then
         log_error "No staged changes for commit $commit_index"
         return 1
     fi
 
+    expected_tree=$(GIT_INDEX_FILE="$candidate_index" git -C "$repo_path" write-tree) || return 1
+    local secret_mode="${AGENT_SWEEP_SECRET_SCAN:-warn}" secret_result secret_exit=0
+    case "$secret_mode" in none|warn|block) ;; *) log_error "Invalid secret scan mode: $secret_mode"; return 1 ;; esac
+    if [[ "$secret_mode" != none ]]; then
+        secret_result=$(run_secret_scan "$repo_path" candidate "$candidate_index") || secret_exit=$?
+        if ! validate_secret_scan_result "$secret_result" "$secret_exit"; then
+            secret_exit=3
+        fi
+        if [[ "$secret_exit" -ne 0 ]]; then
+            if [[ "$secret_mode" == block ]]; then
+                log_error "Candidate secret scan did not pass; commit refused"
+                return 1
+            fi
+            log_warn "Candidate secret scan warning or error; warn mode permits continuation"
+        fi
+    fi
+    if ! prepare_commit_plan_index "$full_plan" "$repo_path" "$candidate_dir/recheck-index" ||
+       [[ "$(GIT_INDEX_FILE="$candidate_dir/recheck-index" git -C "$repo_path" write-tree)" != "$approved_tree" ]]; then
+        log_error "Candidate content changed during secret scanning"
+        return 1
+    fi
+    # Preserve normal project hooks. The final pre-commit check rejects a
+    # hook that changes the already validated candidate, before any commit.
+    original_hooks=$(git -C "$repo_path" rev-parse --git-path hooks) || return 1
+    [[ "$original_hooks" == /* ]] || original_hooks="$repo_path/$original_hooks"
+    mkdir "$candidate_dir/hooks" || return 1
+    for hook in "$original_hooks"/*; do
+        [[ -f "$hook" && -x "$hook" ]] || continue
+        [[ "${hook##*/}" == pre-commit ]] && continue
+        ln -s "$hook" "$candidate_dir/hooks/${hook##*/}" || return 1
+    done
+    printf '%s\n' '#!/usr/bin/env bash
+set -uo pipefail
+if [[ -x "$RU_COMMIT_ORIGINAL_HOOK" ]]; then
+    "$RU_COMMIT_ORIGINAL_HOOK" "$@" || exit $?
+fi
+actual_tree=$(git write-tree) || exit 1
+actual_head=$(git rev-parse --verify HEAD) || exit 1
+actual_ref=$(git symbolic-ref --quiet HEAD) || actual_ref=""
+if [[ "$actual_tree" != "$RU_COMMIT_EXPECTED_TREE" || "$actual_head" != "$RU_COMMIT_EXPECTED_HEAD" || "$actual_ref" != "$RU_COMMIT_EXPECTED_REF" ]]; then
+    printf '\''%s\n'\'' '\''ru: candidate changed during pre-commit; refusing commit'\'' >&2
+    exit 1
+fi' > "$candidate_dir/hooks/pre-commit"
+    chmod +x "$candidate_dir/hooks/pre-commit" || return 1
     local commit_output commit_exit
-    if commit_output=$(git -C "$repo_path" commit -m "$message" 2>&1); then
+    if commit_output=$(GIT_INDEX_FILE="$candidate_index" \
+        RU_COMMIT_ORIGINAL_HOOK="$original_hooks/pre-commit" \
+        RU_COMMIT_EXPECTED_TREE="$expected_tree" RU_COMMIT_EXPECTED_HEAD="$before_head" RU_COMMIT_EXPECTED_REF="$expected_ref" \
+        git -C "$repo_path" -c core.hooksPath="$candidate_dir/hooks" commit -m "$message" 2>&1); then
         commit_exit=0
     else
         commit_exit=$?
@@ -3219,13 +5096,226 @@ commit_plan_stage_and_commit() {
         return "$commit_exit"
     fi
 
+    if [[ "$(git -C "$repo_path" rev-parse 'HEAD^{tree}')" != "$expected_tree" ]]; then
+        log_error "Created commit differs from the validated candidate; publication refused"
+        return 1
+    fi
+    local current_fingerprint=missing
+    if [[ -f "$original_index" ]]; then
+        current_fingerprint=$(git hash-object "$original_index") || return 1
+    fi
+    if [[ "$current_fingerprint" != "$original_fingerprint" ]]; then
+        log_error "Peer index changed during commit; preserving it and refusing publication"
+        return 1
+    fi
+    # Update only approved paths in the real index. All unrelated staged
+    # blobs and every worktree byte remain owned by their original author.
+    cp "$original_index" "$candidate_dir/reconciled-index" || return 1
+    GIT_INDEX_FILE="$candidate_dir/reconciled-index" git --literal-pathspecs -C "$repo_path" reset -q HEAD -- "${candidate_paths[@]}" || return 1
+    cat "$candidate_dir/reconciled-index" > "$original_index.lock" || return 1
+    # Once rename hands the lock file to the index, another Git process can
+    # create its own lock immediately. The EXIT trap must not unlink that one.
+    owns_index_lock=false
+    if ! mv "$original_index.lock" "$original_index"; then
+        log_error "Cannot publish reconciled index; retained candidate requires recovery"
+        return 1
+    fi
+
     log_verbose "Created commit $commit_index: ${message%%$'\n'*}"
     return 0
+    )
 }
 
 # Execute commit plan after validation.
 # Args: $1=commit_plan_json, $2=repo_path
 # Returns: 0=success, 1=failure
+# Scan every commit that will cross the publication boundary. A secret removed
+# from HEAD can still exist in an earlier unpublished commit.
+scan_commit_publication() {
+    local repo_path="$1" base_sha="$2" candidate_sha="$3"
+    local mode="${AGENT_SWEEP_SECRET_SCAN:-warn}" commit_list commit candidate_dir result rc
+    [[ "$mode" == none ]] && return 0
+    case "$mode" in warn|block) ;; *) return 1 ;; esac
+    candidate_dir=$(mktemp -d "${TMPDIR:-/tmp}/ru-publish-scan.XXXXXX") || return 1
+    if [[ -n "$base_sha" ]]; then
+        commit_list=$(git -C "$repo_path" rev-list "$base_sha..$candidate_sha") || return 1
+    else
+        commit_list=$(git -C "$repo_path" rev-list "$candidate_sha") || return 1
+    fi
+    while IFS= read -r commit; do
+        [[ -n "$commit" ]] || continue
+        GIT_INDEX_FILE="$candidate_dir/index" git -C "$repo_path" read-tree "$commit" || return 1
+        rc=0
+        result=$(run_secret_scan "$repo_path" candidate "$candidate_dir/index") || rc=$?
+        if ! validate_secret_scan_result "$result" "$rc"; then
+            [[ "$rc" -ne 0 ]] || rc=3
+        fi
+        if [[ "$rc" -ne 0 ]]; then
+            if [[ "$mode" == block ]]; then
+                log_error "Unpublished commit $commit failed secret scanning; publication refused"
+                return 1
+            fi
+            log_warn "Unpublished commit $commit has a secret warning or scan error; warn mode permits publication"
+        fi
+    done < <(printf '%s\n' "$commit_list")
+}
+
+# Snapshot the actual push URLs, which can differ from the remote's fetch URL.
+get_commit_publication_target() {
+    local repo_path="$1" branch remote fetch_remote target_ref upstream_ref push_mode urls urls_json
+    branch=$(git -C "$repo_path" symbolic-ref --quiet --short HEAD) || return 1
+    fetch_remote=$(git -C "$repo_path" config --get "branch.$branch.remote") || fetch_remote=origin
+    if ! remote=$(git -C "$repo_path" config --get "branch.$branch.pushRemote") &&
+       ! remote=$(git -C "$repo_path" config --get remote.pushDefault); then
+        remote="$fetch_remote"
+    fi
+    target_ref="refs/heads/$branch"
+    upstream_ref=$(git -C "$repo_path" config --get "branch.$branch.merge") || upstream_ref=""
+    push_mode=$(git -C "$repo_path" config --get push.default) || push_mode=simple
+    case "$push_mode" in
+        upstream|tracking)
+            if [[ "$remote" != "$fetch_remote" || "$upstream_ref" != refs/heads/* ]]; then
+                log_error "Upstream publication requires the configured upstream remote and branch"
+                return 1
+            fi
+            target_ref="$upstream_ref"
+            ;;
+        simple)
+            # A plan explicitly publishes its one configured upstream branch;
+            # triangular workflows instead use the current branch at its push
+            # remote. This is an explicit refspec, not an implicit git push.
+            if [[ "$remote" == "$fetch_remote" && "$upstream_ref" == refs/heads/* ]]; then
+                target_ref="$upstream_ref"
+            fi
+            ;;
+        current|matching) ;;  # Publish only this candidate, never other branches.
+        nothing)
+            log_error "Publication is disabled by push.default=nothing"
+            return 1
+            ;;
+        *) log_error "Invalid push.default publication mode: $push_mode"; return 1 ;;
+    esac
+    [[ -n "$remote" && "$target_ref" == refs/heads/* ]] || return 1
+    git check-ref-format "$target_ref" || return 1
+    if [[ "$remote" == . ]]; then
+        urls=$(cd "$repo_path" && pwd -P) || return 1
+    else
+        urls=$(git -C "$repo_path" remote get-url --push --all "$remote") || return 1
+    fi
+    # Repeated URL entries identify one receiver; publish to it exactly once.
+    urls_json=$(printf '%s\n' "$urls" | jq -Rsc 'split("\n") | reduce .[] as $url ([]; if $url == "" or index($url) != null then . else . + [$url] end)') || return 1
+    jq -cen --arg branch "$branch" --arg remote "$remote" --arg ref "$target_ref" --argjson urls "$urls_json" \
+        '{branch:$branch,remote:$remote,ref:$ref,urls:$urls} | select(.urls | length > 0)'
+}
+
+# Use a private, full-length alias so Git resolves an already expanded URL
+# exactly once. Passing that URL directly can apply insteadOf a second time.
+# Command-scoped remote settings also keep later pushes on the scanned receiver.
+run_commit_publication_transport() {
+    local repo_path="$1" remote="$2" destination="$3" operation="$4"
+    shift 4
+    local transport_alias="ru-publication-${BASHPID:-$$}-${RANDOM}-${RANDOM}://" resolved
+    # Bind a fresh remote name that no config file holds, so its only URL is
+    # the alias. Replacing the named remote's own URLs would need an empty
+    # `-c remote.X.url=` to clear its list first, and Git 2.34 and 2.43 (the
+    # stock git on Ubuntu 22.04 and 24.04) take that as one more URL, so
+    # every publication there failed the bind check. The
+    # named remote's other settings (fetch refspecs, so its tracking refs
+    # update as before; proxy, push options, receive/upload-pack) are copied
+    # onto the fresh name, and hooks still see the named remote.
+    local transport_remote="ru-publication-${BASHPID:-$$}-${RANDOM}-${RANDOM}" hook_remote="$remote"
+    local -a transport_config=(-c "url.$destination.insteadOf=$transport_alias")
+    if [[ "$remote" == . ]]; then
+        hook_remote="ru-publication-local-${BASHPID:-$$}"
+    else
+        local entry key prefix="remote.$remote."
+        while IFS= read -r -d '' entry; do
+            key="${entry%%$'\n'*}"
+            [[ "$key" == "$prefix"* ]] || continue
+            key="${key#"$prefix"}"
+            [[ "$key" != *.* ]] || continue
+            case "$key" in url|pushurl|mirror) continue ;; esac
+            if [[ "$entry" == *$'\n'* ]]; then
+                transport_config+=(-c "remote.$transport_remote.$key=${entry#*$'\n'}")
+            else
+                transport_config+=(-c "remote.$transport_remote.$key")
+            fi
+        done < <(git -C "$repo_path" config --null --list)
+    fi
+    transport_config+=(
+        -c "remote.$transport_remote.url=$transport_alias"
+        -c "remote.$transport_remote.pushurl=$transport_alias"
+        -c "remote.$transport_remote.mirror=false"
+        # Push only the one ref requested; followTags would add local tags.
+        -c "push.followTags=false"
+    )
+    # `git remote get-url` does not see a remote defined only by -c, so check
+    # that the fresh remote's push URLs are exactly the alias and that the
+    # alias expands (insteadOf applied) to exactly the scanned destination.
+    local push_urls
+    push_urls=$(git -C "$repo_path" "${transport_config[@]}" config --get-all "remote.$transport_remote.pushurl") || return 1
+    resolved=$(git -C "$repo_path" "${transport_config[@]}" ls-remote --get-url "$transport_remote") || return 1
+    if [[ "$push_urls" != "$transport_alias" || "$resolved" != "$destination" ]]; then
+        log_error "Cannot bind transport to the scanned publication destination"
+        return 1
+    fi
+    case "$operation" in
+        inspect) run_network_command git -C "$repo_path" "${transport_config[@]}" ls-remote --heads "$transport_remote" "$@" ;;
+        inspect-tag) run_network_command git -C "$repo_path" "${transport_config[@]}" ls-remote --tags --refs "$transport_remote" "$@" ;;
+        fetch) run_network_command git -C "$repo_path" "${transport_config[@]}" fetch --no-tags "$transport_remote" "$@" ;;
+        push)
+            # A release pushes its annotated tag object (source) while HEAD
+            # stays the tagged commit (candidate); a commit push uses neither.
+            local target_ref="$1" expected_head="$2" expected_old="${3:-}"
+            local source="${4:-$2}" candidate="${5:-$2}"
+            local guard_dir original_hooks hook
+            guard_dir=$(mktemp -d "${TMPDIR:-/tmp}/ru-publication-guard.XXXXXX") || return 1
+            original_hooks=$(git -C "$repo_path" rev-parse --git-path hooks) || return 1
+            [[ "$original_hooks" == /* ]] || original_hooks="$repo_path/$original_hooks"
+            mkdir "$guard_dir/hooks" || return 1
+            for hook in "$original_hooks"/*; do
+                [[ -f "$hook" && -x "$hook" ]] || continue
+                [[ "${hook##*/}" == pre-push ]] && continue
+                ln -s "$hook" "$guard_dir/hooks/${hook##*/}" || return 1
+            done
+            printf '%s\n' '#!/usr/bin/env bash
+set -uo pipefail
+if [[ "${2:-}" != "$RU_PUBLICATION_EXPECTED_DESTINATION" ]]; then
+    printf '\''%s\n'\'' '\''ru: actual receiver differs from the scanned publication destination; refusing push'\'' >&2
+    exit 1
+fi
+cat > "$RU_PUBLICATION_INPUT" || exit 1
+if [[ -x "$RU_PUBLICATION_ORIGINAL_HOOK" ]]; then
+    "$RU_PUBLICATION_ORIGINAL_HOOK" "$RU_PUBLICATION_HOOK_REMOTE" "${@:2}" < "$RU_PUBLICATION_INPUT" || exit $?
+fi
+update_count=0
+while IFS='\'' '\'' read -r local_ref local_oid remote_ref remote_oid extra; do
+    [[ -n "$local_ref" && -n "$local_oid" && -n "$remote_ref" && -n "$remote_oid" && -z "$extra" ]] || exit 1
+    [[ ! "$remote_oid" =~ ^0+$ ]] || remote_oid=""
+    if [[ "$local_oid" != "$RU_PUBLICATION_EXPECTED_HEAD" || "$remote_ref" != "$RU_PUBLICATION_EXPECTED_REF" || "$remote_oid" != "$RU_PUBLICATION_EXPECTED_OLD" ]]; then
+        printf '\''%s\n'\'' '\''ru: advertised receiver differs from scanned history; refusing push'\'' >&2
+        exit 1
+    fi
+    update_count=$((update_count + 1))
+done < "$RU_PUBLICATION_INPUT"
+if [[ "$(git rev-parse --verify HEAD)" != "$RU_PUBLICATION_EXPECTED_CANDIDATE" ]] ||
+   [[ "$update_count" -eq 0 && "$RU_PUBLICATION_EXPECTED_OLD" != "$RU_PUBLICATION_EXPECTED_HEAD" ]]; then
+    printf '\''%s\n'\'' '\''ru: publication candidate changed or its update is missing; refusing push'\'' >&2
+    exit 1
+fi' > "$guard_dir/hooks/pre-push"
+            chmod +x "$guard_dir/hooks/pre-push" || return 1
+            RU_PUBLICATION_INPUT="$guard_dir/advertised-updates" \
+            RU_PUBLICATION_ORIGINAL_HOOK="$original_hooks/pre-push" \
+            RU_PUBLICATION_EXPECTED_HEAD="$expected_head" RU_PUBLICATION_EXPECTED_REF="$target_ref" \
+            RU_PUBLICATION_EXPECTED_OLD="$expected_old" RU_PUBLICATION_EXPECTED_DESTINATION="$destination" \
+            RU_PUBLICATION_EXPECTED_CANDIDATE="$candidate" RU_PUBLICATION_HOOK_REMOTE="$hook_remote" \
+                run_network_command git -C "$repo_path" "${transport_config[@]}" \
+                -c core.hooksPath="$guard_dir/hooks" push "$transport_remote" "$source:$target_ref"
+            ;;
+        *) return 1 ;;
+    esac
+}
+
 execute_commit_plan() {
     local plan_json="$1"
     local repo_path="$2"
@@ -3256,33 +5346,45 @@ execute_commit_plan() {
         return 1
     fi
 
+    local approved_tree="$COMMIT_PLAN_VALIDATED_TREE" expected_head="$COMMIT_PLAN_BASE_HEAD"
+
     local push_flag
     push_flag=$(json_get_field "$plan_json" "push" || echo "")
     [[ -z "$push_flag" || "$push_flag" == "null" ]] && push_flag="false"
+    local publication_target=null
+    if [[ "$push_flag" == true ]] && ! publication_target=$(get_commit_publication_target "$repo_path"); then
+        log_error "Cannot determine the requested publication destinations"
+        return 1
+    fi
 
     local commit_index=0
     local commit_json
     while IFS= read -r commit_json; do
         ((commit_index++))
 
-        local message
+        local message commit_source
         message=$(echo "$commit_json" | jq -r '.message // empty' 2>/dev/null)
+        commit_source=$(run_with_input "$commit_json" jq -r '.source // "worktree"') || return 1
         if [[ -z "$message" ]]; then
             log_error "Commit $commit_index has no message"
             return 1
         fi
 
-        local -a files=()
-        mapfile -t files < <(echo "$commit_json" | jq -r '.files[] | gsub("^\\s+|\\s+$";"")' 2>/dev/null)
-        if [[ ${#files[@]} -eq 0 ]]; then
+        local -a commit_files=()
+        local candidate_file
+        while IFS= read -r -d '' candidate_file; do
+            commit_files+=("$candidate_file")
+        done < <(printf '%s' "$commit_json" | jq -j '.files[] | ., "\u0000"')
+        if [[ ${#commit_files[@]} -eq 0 ]]; then
             log_error "Commit $commit_index has no files"
             return 1
         fi
 
         log_info "Applying commit $commit_index..."
-        if ! commit_plan_stage_and_commit "$repo_path" "$commit_index" "$message" "${files[@]}"; then
+        if ! commit_plan_stage_and_commit "$repo_path" "$commit_index" "$message" "$expected_head" "$approved_tree" "$plan_json" "$commit_source" "${commit_files[@]}"; then
             return 1
         fi
+        expected_head=$(git -C "$repo_path" rev-parse HEAD) || return 1
     done < <(echo "$plan_json" | jq -c '.commits[]' 2>/dev/null)
 
     if [[ $commit_index -eq 0 ]]; then
@@ -3291,17 +5393,70 @@ execute_commit_plan() {
     fi
 
     if [[ "$push_flag" == "true" ]]; then
-        local output exit_code
-        if output=$(git -C "$repo_path" push 2>&1); then
-            exit_code=0
-        else
-            exit_code=$?
+        local output exit_code remote target_ref destination remote_sha remote_tip candidate_dir
+        remote=$(run_with_input "$publication_target" jq -r '.remote') || return 1
+        target_ref=$(run_with_input "$publication_target" jq -r '.ref') || return 1
+        candidate_dir=$(mktemp -d "${TMPDIR:-/tmp}/ru-publication-candidate.XXXXXX") || return 1
+        if [[ "$(get_commit_publication_target "$repo_path")" != "$publication_target" ]]; then
+            log_error "Publication destinations changed during candidate execution"
+            return 1
         fi
-
-        if [[ $exit_code -ne 0 ]]; then
-            log_error "Push failed: $output"
-            return "$exit_code"
+        run_with_input "$publication_target" jq -j '.urls[] | ., "\u0000"' > "$candidate_dir/destinations" || return 1
+        local observed_tips='[]'
+        # Inspect and scan every receiver before publishing to any of them.
+        # ls-remote with a remote name would inspect its fetch URL instead.
+        while IFS= read -r -d '' destination; do
+            if ! remote_tip=$(run_commit_publication_transport "$repo_path" "$remote" "$destination" inspect "$target_ref"); then
+                log_error "Cannot inspect an actual publication destination"
+                return 1
+            fi
+            remote_sha="${remote_tip%%$'\t'*}"
+            if [[ -n "$remote_sha" ]]; then
+                if ! run_commit_publication_transport "$repo_path" "$remote" "$destination" fetch "$target_ref"; then
+                    return 1
+                fi
+                if ! git -C "$repo_path" merge-base --is-ancestor "$remote_sha" "$expected_head"; then
+                    log_error "Publication would not fast-forward an actual receiver"
+                    return 1
+                fi
+            fi
+            if ! scan_commit_publication "$repo_path" "$remote_sha" "$expected_head"; then
+                return 1
+            fi
+            observed_tips=$(run_with_input "$observed_tips" jq -c --arg url "$destination" --arg sha "$remote_sha" '. + [{url:$url,sha:$sha}]') || return 1
+        done < "$candidate_dir/destinations"
+        if [[ "$(git -C "$repo_path" rev-parse HEAD)" != "$expected_head" ]] ||
+           ! prepare_commit_plan_index "$plan_json" "$repo_path" "$candidate_dir/index" ||
+           [[ "$(GIT_INDEX_FILE="$candidate_dir/index" git -C "$repo_path" write-tree)" != "$approved_tree" ]] ||
+           [[ "$(get_commit_publication_target "$repo_path")" != "$publication_target" ]]; then
+            log_error "Candidate changed before publication"
+            return 1
         fi
+        while IFS= read -r -d '' destination; do
+            remote_sha=$(run_with_input "$observed_tips" jq -r --arg url "$destination" '[.[] | select(.url == $url)][0].sha') || return 1
+            if ! remote_tip=$(run_commit_publication_transport "$repo_path" "$remote" "$destination" inspect "$target_ref") ||
+               [[ "${remote_tip%%$'\t'*}" != "$remote_sha" ]]; then
+                log_error "A publication destination changed after its history scan"
+                return 1
+            fi
+        done < "$candidate_dir/destinations"
+        while IFS= read -r -d '' destination; do
+            remote_sha=$(run_with_input "$observed_tips" jq -r --arg url "$destination" '[.[] | select(.url == $url)][0].sha') || return 1
+            if output=$(run_commit_publication_transport "$repo_path" "$remote" "$destination" push "$target_ref" "$expected_head" "$remote_sha" 2>&1); then
+                exit_code=0
+            else
+                exit_code=$?
+            fi
+            if [[ $exit_code -ne 0 ]]; then
+                log_error "Push failed: $output"
+                return "$exit_code"
+            fi
+            if ! remote_tip=$(run_commit_publication_transport "$repo_path" "$remote" "$destination" inspect "$target_ref") ||
+               [[ "${remote_tip%%$'\t'*}" != "$expected_head" ]]; then
+                log_error "Actual receiver does not match the approved candidate"
+                return 1
+            fi
+        done < "$candidate_dir/destinations"
         log_info "Pushed to remote"
     fi
 
@@ -3341,25 +5496,44 @@ validate_release_plan() {
     fi
 
     # Extract required fields
-    local version tag_name title body files_json
+    local version tag_name title body files_json tag_field
+    RELEASE_PLAN_NO_RELEASE=false
     version=$(json_get_field "$plan_json" "version" || echo "")
     tag_name=$(json_get_field "$plan_json" "tag_name" || echo "")
+    tag_field=$(json_get_field "$plan_json" "tag" || echo "")
     title=$(json_get_field "$plan_json" "title" || echo "")
     body=$(json_get_field "$plan_json" "body" || echo "")
     files_json=$(json_get_field "$plan_json" "files" || echo "")
+    [[ "$tag_name" != null ]] || tag_name=""
+    [[ "$tag_field" != null ]] || tag_field=""
 
-    # 1. Validate version format (semver: vX.Y.Z or X.Y.Z)
+    # 1. Validate version format (semver: vX.Y.Z or X.Y.Z). The phase prompt
+    # asks for a null version when no release is warranted.
     if [[ -z "$version" || "$version" == "null" ]]; then
-        VALIDATION_ERROR="Missing version in release plan"
-        return 1
+        local declined_files declined_entry
+        declined_files=$(json_get_field "$plan_json" "version_files" || echo "")
+        declined_entry=$(json_get_field "$plan_json" "changelog_entry" || echo "")
+        if [[ -n "$tag_name" || -n "$tag_field" ]] ||
+           [[ -n "$declined_files" && "$declined_files" != null && "$declined_files" != "[]" ]] ||
+           [[ -n "$declined_entry" && "$declined_entry" != null ]]; then
+            VALIDATION_ERROR="Missing version in release plan"
+            return 1
+        fi
+        RELEASE_PLAN_NO_RELEASE=true
+        return 0
     fi
     if ! [[ "$version" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?(\+[a-zA-Z0-9.-]+)?$ ]]; then
         VALIDATION_ERROR="Invalid version format: $version (expected semver like v1.2.3 or 1.2.3)"
         return 1
     fi
 
-    # 2. Validate tag_name
-    if [[ -z "$tag_name" || "$tag_name" == "null" ]]; then
+    # 2. Validate the tag: "tag" (the prompt's field) or the older "tag_name"
+    if [[ -n "$tag_field" && -n "$tag_name" && "$tag_field" != "$tag_name" ]]; then
+        VALIDATION_ERROR="Release plan tag ($tag_field) and tag_name ($tag_name) disagree"
+        return 1
+    fi
+    [[ -n "$tag_field" ]] && tag_name="$tag_field"
+    if [[ -z "$tag_name" ]]; then
         # Default to version if tag_name not provided
         tag_name="$version"
     fi
@@ -3367,14 +5541,42 @@ validate_release_plan() {
     if [[ "$version" == v* && "$tag_name" != v* ]]; then
         tag_name="v$tag_name"
     fi
-    # Check tag doesn't already exist
-    if git -C "$repo_path" rev-parse "refs/tags/$tag_name" >/dev/null 2>&1; then
+    # Check tag doesn't already exist, unless it is this release's own tag
+    # from an interrupted run that recorded it
+    if git -C "$repo_path" rev-parse "refs/tags/$tag_name" >/dev/null 2>&1 &&
+       ! release_state_resumes "$repo_path" "$tag_name"; then
         VALIDATION_ERROR="Tag already exists: $tag_name"
         return 1
     fi
     # Validate tag name characters (no shell metacharacters)
     if [[ "$tag_name" =~ [\;\&\|\$\`\(\)\{\}\<\>\'\"\!\#\*\?\\] ]]; then
         VALIDATION_ERROR="Tag name contains unsafe characters: $tag_name"
+        return 1
+    fi
+    if [[ "$tag_name" == -* ]] || ! git check-ref-format "refs/tags/$tag_name"; then
+        VALIDATION_ERROR="Invalid tag name: $tag_name"
+        return 1
+    fi
+    local plain_version="${version#v}"
+    if [[ "$tag_name" != "$plain_version" && "$tag_name" != "v$plain_version" ]]; then
+        VALIDATION_ERROR="Tag $tag_name does not name version $version"
+        return 1
+    fi
+
+    # 2a. Version files, changelog entry and checks are applied and run by
+    # execute_release_plan, so each must be exactly checkable here.
+    local action_field action_value actions_present=false
+    for action_field in version_files changelog_entry checks; do
+        action_value=$(json_get_field "$plan_json" "$action_field" || echo "")
+        [[ -n "$action_value" && "$action_value" != null ]] && actions_present=true
+    done
+    if [[ "$actions_present" == true ]]; then
+        if ! command -v jq &>/dev/null; then
+            VALIDATION_ERROR="jq is required to validate release version files and checks"
+            return 1
+        fi
+        validate_release_plan_actions "$plan_json" "$repo_path" "$plain_version" || return 1
+    elif ! release_version_file_agrees "$repo_path" "$plain_version"; then
         return 1
     fi
 
@@ -3440,6 +5642,12 @@ validate_release_plan() {
                     VALIDATION_ERROR="Denied file in release assets: $normalized"
                     return 1
                 fi
+                # An uploaded asset must be the repository's own file, not
+                # whatever a symbolic link on its path points to.
+                if ! release_path_has_no_symlink "$repo_path" "$normalized"; then
+                    VALIDATION_ERROR="Release asset path contains a symbolic link: $normalized"
+                    return 1
+                fi
 
                 # Verify file exists
                 if [[ ! -f "$repo_path/$normalized" ]]; then
@@ -3449,10 +5657,14 @@ validate_release_plan() {
         fi
     fi
 
-    # 6. Validate changelog if specified
-    local changelog
+    # 6. Validate changelog if specified. A plan with a changelog_entry has
+    # execute_release_plan add the entry (or create the file), so neither
+    # warning would be true for it.
+    local changelog planned_entry
     changelog=$(json_get_field "$plan_json" "changelog" || echo "")
-    if [[ -n "$changelog" && "$changelog" != "null" ]]; then
+    planned_entry=$(json_get_field "$plan_json" "changelog_entry" || echo "")
+    [[ "$planned_entry" != null ]] || planned_entry=""
+    if [[ -n "$changelog" && "$changelog" != "null" && -z "$planned_entry" ]]; then
         if [[ ! -f "$repo_path/$changelog" ]]; then
             VALIDATION_WARNINGS+=("Changelog file not found: $changelog")
         else
@@ -3467,10 +5679,693 @@ validate_release_plan() {
     return 0
 }
 
+# Succeed when no existing component of the repository-relative PATH is a
+# symbolic link, so writing or uploading it cannot reach outside the repo.
+release_path_has_no_symlink() {
+    local repo_path="$1" rest="$2" prefix="" part
+    while [[ -n "$rest" ]]; do
+        part="${rest%%/*}"
+        if [[ "$rest" == */* ]]; then rest="${rest#*/}"; else rest=""; fi
+        [[ -n "$part" ]] || continue
+        prefix+="${prefix:+/}$part"
+        [[ ! -L "$repo_path/$prefix" ]] || return 1
+    done
+}
+
+# A tracked top-level VERSION file must name the released version, unless the
+# plan lists it in version_files (pass "listed" as $3). Sets VALIDATION_ERROR.
+release_version_file_agrees() {
+    local repo_path="$1" version="$2" listed="${3:-}" current
+    [[ "$listed" != listed && -f "$repo_path/VERSION" ]] || return 0
+    git -C "$repo_path" ls-files --error-unmatch -- VERSION >/dev/null 2>&1 || return 0
+    current=$(tr -d ' \t\r\n' < "$repo_path/VERSION") || return 1
+    if [[ "$current" != "$version" && "$current" != "v$version" ]]; then
+        VALIDATION_ERROR="VERSION says $current; a $version release must list it in version_files"
+        return 1
+    fi
+}
+
+# Check the version files, changelog entry and checks a release plan asks
+# execute_release_plan to apply. Sets VALIDATION_ERROR on failure.
+validate_release_plan_actions() {
+    local plan_json="$1" repo_path="$2" version="$3" path new entry unknown listed=""
+    if ! run_with_input "$plan_json" jq -e '
+        ((.version_files // []) | type == "array" and all(.[]; type == "object" and
+            (.path | type == "string" and length > 0) and
+            (.old | type == "string" and length > 0 and (contains("\n") | not)) and
+            (.new | type == "string" and length > 0 and (contains("\n") | not)))) and
+        ((.changelog_entry // "") | type == "string") and
+        ((.checks // []) | type == "array" and all(.[]; type == "string"))' >/dev/null 2>&1; then
+        VALIDATION_ERROR="Release plan version_files, changelog_entry or checks are malformed"
+        return 1
+    fi
+    unknown=$(run_with_input "$plan_json" jq -r '[(.checks // [])[] | select(. as $check |
+        any("tests", "test", "lint", "secrets", "secret-scan", "ci", "checksums"; . == $check) | not)] | join(", ")') || return 1
+    if [[ -n "$unknown" ]]; then
+        VALIDATION_ERROR="Unknown release check: $unknown"
+        return 1
+    fi
+
+    local seen=$'\n'
+    while IFS= read -r -d '' path && IFS= read -r -d '' new; do
+        path="${path#./}"
+        case "$path" in
+            ""|.|/*|..|../*|*/..|*/../*)
+                VALIDATION_ERROR="Unsafe version file path: $path"
+                return 1
+                ;;
+        esac
+        if is_file_denied "$path"; then
+            VALIDATION_ERROR="Denied version file: $path"
+            return 1
+        fi
+        if [[ ! -f "$repo_path/$path" || -L "$repo_path/$path" ]] ||
+           ! git -C "$repo_path" ls-files --error-unmatch -- "$path" >/dev/null 2>&1; then
+            VALIDATION_ERROR="Version file is not a tracked regular file: $path"
+            return 1
+        fi
+        if [[ "$new" != "$version" && "$new" != "v$version" ]]; then
+            VALIDATION_ERROR="Version file $path would be set to $new, not the released version $version"
+            return 1
+        fi
+        if [[ "$seen" == *$'\n'"$path"$'\n'* ]]; then
+            VALIDATION_ERROR="Version file listed twice: $path"
+            return 1
+        fi
+        seen+="$path"$'\n'
+    done < <(run_with_input "$plan_json" jq -j '(.version_files // [])[] | .path, "\u0000", .new, "\u0000"')
+    [[ "$seen" == *$'\n'VERSION$'\n'* ]] && listed=listed
+    release_version_file_agrees "$repo_path" "$version" "$listed" || return 1
+
+    entry=$(run_with_input "$plan_json" jq -r '.changelog_entry // empty') || return 1
+    if [[ -n "$entry" ]]; then
+        if [[ ${#entry} -gt 20000 ]]; then
+            VALIDATION_ERROR="Changelog entry too long: ${#entry} chars (max 20000)"
+            return 1
+        fi
+        if [[ "$entry" != *"$version"* ]]; then
+            VALIDATION_ERROR="Changelog entry does not name version $version"
+            return 1
+        fi
+        path=$(run_with_input "$plan_json" jq -r '.changelog // empty') || return 1
+        path="${path#./}"
+        if [[ -n "$path" ]]; then
+            case "$path" in
+                .|/*|..|../*|*/..|*/../*)
+                    VALIDATION_ERROR="Unsafe changelog path: $path"
+                    return 1
+                    ;;
+            esac
+            if is_file_denied "$path" || ! release_path_has_no_symlink "$repo_path" "$path"; then
+                VALIDATION_ERROR="Changelog path cannot be written: $path"
+                return 1
+            fi
+        fi
+    fi
+    return 0
+}
+
+#------------------------------------------------------------------------------
+# AGENT-SWEEP RELEASE EXECUTION (bd-tr5y.7)
+#
+# A release plan is applied deterministically: its version files and changelog
+# entry are committed, its checks run on a clean checkout of that commit, and
+# only then are the branch and an annotated tag published to the receivers
+# commit plans use. The GitHub release, CI and checksums are observed, not
+# assumed. Each completed step is recorded in the repository's git directory,
+# so a retry continues without duplicating a commit, tag or release.
+#------------------------------------------------------------------------------
+
+# Where a release records its completed steps: inside the git directory, so
+# the record follows the clone and is never committed.
+release_state_file() {
+    local repo_path="$1" tag="$2" dir
+    dir=$(git -C "$repo_path" rev-parse --git-path ru-release) || return 1
+    [[ "$dir" == /* ]] || dir="$repo_path/$dir"
+    printf '%s/%s.json\n' "$dir" "${tag//\//%2F}"
+}
+
+# An existing local tag belongs to this release when an unfinished run
+# recorded creating exactly that tag object.
+release_state_resumes() {
+    local repo_path="$1" tag="$2" file object
+    command -v jq &>/dev/null || return 1
+    file=$(release_state_file "$repo_path" "$tag") || return 1
+    [[ -f "$file" ]] || return 1
+    object=$(git -C "$repo_path" rev-parse --verify --quiet "refs/tags/$tag") || return 1
+    jq -e --arg object "$object" '.tag_object == $object and .complete != true' "$file" >/dev/null 2>&1
+}
+
+# Apply a jq filter (after any jq options) to a release state file.
+release_state_set() {
+    local file="$1" filter="$2" current='{}'
+    shift 2
+    if [[ -f "$file" ]]; then
+        current=$(cat "$file") || return 1
+    fi
+    current=$(run_with_input "$current" jq -c "$@" "$filter | .updated_at = (now | todate)") || return 1
+    write_json_atomic "$file" "$current"
+}
+
+# awk helper shared by the version-file and changelog updates: count the
+# whole-word occurrences of s in line (a leading v or V is allowed) and set
+# FIRST to the position of the first.
+RU_RELEASE_AWK_COUNT='
+function count(line, s,    n, off, i, pre, post) {
+    n = 0; off = 0; FIRST = 0
+    while ((i = index(substr(line, off + 1), s)) > 0) {
+        i += off
+        pre = (i > 1) ? substr(line, i - 1, 1) : ""
+        if ((pre == "v" || pre == "V") && i > 2) pre = substr(line, i - 2, 1)
+        else if (pre == "v" || pre == "V") pre = ""
+        post = substr(line, i + length(s), 1)
+        if (pre !~ /[0-9A-Za-z._+-]/ && post !~ /[0-9A-Za-z._+-]/) {
+            n++
+            if (!FIRST) FIRST = i
+        }
+        off = i
+    }
+    return n
+}'
+
+# Change a version file from OLD to NEW on the one line that declares it.
+# VERSION files hold only the version; JSON files declare a "version" key and
+# TOML files a version in [package], [project], [tool.poetry] or
+# [workspace.package]. Elsewhere OLD must occur once as a whole word, or once
+# on a line that assigns a version. Prints "updated", or "current" when the
+# file already declares NEW. Returns 3 when no declaration is found and 4 when
+# more than one could be meant; the file is then unchanged.
+release_update_version_file() {
+    local repo_path="$1" path="$2" old="$3" new="$4"
+    local file="$repo_path/$path" tmp result rc=0 final_newline=1
+    [[ -f "$file" && ! -L "$file" ]] || return 3
+    [[ -s "$file" && -n "$(tail -c 1 "$file")" ]] && final_newline=0
+    tmp=$(mktemp_file) || return 1
+    result=$(RU_RELEASE_OLD="$old" RU_RELEASE_NEW="$new" awk -v base="${path##*/}" -v out="$tmp" \
+        -v final_newline="$final_newline" "$RU_RELEASE_AWK_COUNT"'
+        function declares(i) {
+            if (base ~ /\.json$/) return L[i] ~ /^[ \t]*"version"[ \t]*:/
+            if (base ~ /\.toml$/) {
+                return (S[i] == "[package]" || S[i] == "[project]" || S[i] == "[tool.poetry]" ||
+                        S[i] == "[workspace.package]") && L[i] ~ /^[ \t]*version[ \t]*=/
+            }
+            return L[i] ~ /[Vv][Ee][Rr][Ss][Ii][Oo][Nn][A-Za-z_"\047]*[ \t]*[:=]/
+        }
+        # The line declaring s: > 0, 0 when none, -1 when ambiguous.
+        function locate(s,    i, c, n, hit, total, assigned, assigned_hit, line) {
+            n = 0; total = 0; assigned = 0
+            for (i = 1; i <= N; i++) {
+                if (base == "VERSION" || base == "VERSION.txt") {
+                    line = L[i]; sub(/\r$/, "", line); gsub(/^[ \t]+|[ \t]+$/, "", line)
+                    if (NONBLANK == 1 && (line == s || line == "v" s)) { n++; hit = i }
+                    continue
+                }
+                c = count(L[i], s)
+                total += c
+                if (c == 1 && (base ~ /\.(json|toml)$/) && declares(i)) { n++; hit = i }
+                if (c == 1 && base !~ /\.(json|toml)$/) {
+                    n++; hit = i
+                    if (declares(i)) { assigned++; assigned_hit = i }
+                }
+            }
+            if (base == "VERSION" || base == "VERSION.txt" || base ~ /\.(json|toml)$/)
+                return n == 1 ? hit : (n == 0 ? 0 : -1)
+            if (total == 0) return 0
+            if (total == 1 && n == 1) return hit
+            return assigned == 1 ? assigned_hit : -1
+        }
+        {
+            L[NR] = $0
+            if ($0 ~ /^[ \t]*\[/) { section = $0; sub(/#.*/, "", section); gsub(/[ \t\r]/, "", section) }
+            S[NR] = section
+            if ($0 !~ /^[ \t\r]*$/) NONBLANK++
+        }
+        END {
+            N = NR
+            old = ENVIRON["RU_RELEASE_OLD"]; new = ENVIRON["RU_RELEASE_NEW"]
+            k = locate(old)
+            if (k < 0) exit 4
+            if (k == 0) {
+                k = locate(new)
+                if (k < 0) exit 4
+                if (k == 0) exit 3
+                print "current"
+                exit 0
+            }
+            count(L[k], old)
+            L[k] = substr(L[k], 1, FIRST - 1) new substr(L[k], FIRST + length(old))
+            for (i = 1; i <= N; i++) printf "%s%s", L[i], (i < N || final_newline) ? "\n" : "" > out
+            print "updated"
+        }' "$file") || rc=$?
+    if [[ $rc -eq 0 && "$result" == updated ]]; then
+        cat "$tmp" > "$file" || rc=1
+    fi
+    rm -f "$tmp"
+    [[ $rc -eq 0 ]] || return "$rc"
+    printf '%s\n' "$result"
+}
+
+# Add a release's changelog entry above the newest release section (the first
+# "## " heading other than "## [Unreleased]"), or at the end when there is
+# none; a missing changelog is created. Prints "updated", or "current" when a
+# heading already names this version.
+release_update_changelog() {
+    local repo_path="$1" path="$2" entry="$3" version="$4"
+    local file="$repo_path/$path" tmp result rc=0
+    while [[ "$entry" == *$'\n' ]]; do entry="${entry%$'\n'}"; done
+    release_path_has_no_symlink "$repo_path" "$path" || return 1
+    if [[ ! -e "$file" && ! -L "$file" ]]; then
+        mkdir -p "$(dirname "$file")" && printf '# Changelog\n\n%s\n' "$entry" > "$file" || return 1
+        printf '%s\n' updated
+        return 0
+    fi
+    [[ -f "$file" && ! -L "$file" ]] || return 1
+    tmp=$(mktemp_file) || return 1
+    result=$(RU_RELEASE_ENTRY="$entry" RU_RELEASE_VERSION="$version" awk -v out="$tmp" "$RU_RELEASE_AWK_COUNT"'
+        { L[NR] = $0 }
+        END {
+            entry = ENVIRON["RU_RELEASE_ENTRY"]; v = ENVIRON["RU_RELEASE_VERSION"]
+            for (i = 1; i <= NR; i++) if (L[i] ~ /^#/ && count(L[i], v) > 0) { print "current"; exit 0 }
+            at = 0
+            # Keep a Changelog keeps "## [Unreleased]" above every release.
+            for (i = 1; i <= NR; i++) if (L[i] ~ /^## / && L[i] !~ /^## \[?[Uu]nreleased/) { at = i; break }
+            for (i = 1; i <= NR; i++) {
+                if (i == at) printf "%s\n\n", entry > out
+                print L[i] > out
+            }
+            if (!at) {
+                if (NR > 0 && L[NR] !~ /^[ \t\r]*$/) print "" > out
+                printf "%s\n", entry > out
+            }
+            print "updated"
+        }' "$file") || rc=$?
+    if [[ $rc -eq 0 && "$result" == updated ]]; then
+        cat "$tmp" > "$file" || rc=1
+    fi
+    rm -f "$tmp"
+    [[ $rc -eq 0 ]] || return "$rc"
+    printf '%s\n' "$result"
+}
+
+# The changelog a release entry goes into: the plan's "changelog", else the
+# first existing conventional file, else a new CHANGELOG.md.
+release_changelog_path() {
+    local repo_path="$1" plan_json="$2" path candidate
+    path=$(run_with_input "$plan_json" jq -r '.changelog // empty') || return 1
+    if [[ -n "$path" ]]; then
+        printf '%s\n' "${path#./}"
+        return 0
+    fi
+    for candidate in CHANGELOG.md CHANGELOG CHANGES.md HISTORY.md; do
+        if [[ -f "$repo_path/$candidate" ]]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    printf '%s\n' CHANGELOG.md
+}
+
+# Put back release files this run changed. They were verified clean first, so
+# HEAD holds their previous bytes; a changelog this run created is removed.
+release_restore_paths() {
+    local repo_path="$1" created="$2" path
+    shift 2
+    for path in "$@"; do
+        if [[ "$path" == "$created" ]]; then
+            git -C "$repo_path" rm --cached --quiet --ignore-unmatch -- "$path" >/dev/null 2>&1
+            rm -f -- "${repo_path:?}/$path"
+        else
+            git -C "$repo_path" reset --quiet -- "$path" >/dev/null 2>&1
+            git -C "$repo_path" checkout --quiet HEAD -- "$path" >/dev/null 2>&1
+        fi
+    done
+}
+
+# Apply the plan's version files and changelog entry and commit exactly those
+# paths. Prints the release commit: the new commit, or HEAD when every change
+# is already present (a retry after an earlier run made the commit).
+release_prepare_commit() {
+    local repo_path="$1" plan_json="$2" tag="$3" version="$4" entry="$5"
+    local path old new result rc changelog="" created=""
+    local -a paths=() changed=()
+    while IFS= read -r -d '' path; do
+        paths+=("${path#./}")
+    done < <(run_with_input "$plan_json" jq -j '(.version_files // [])[] | .path, "\u0000"')
+    if [[ -n "$entry" ]]; then
+        changelog=$(release_changelog_path "$repo_path" "$plan_json") || return 1
+        paths+=("$changelog")
+    fi
+    # Only clean paths change, so the commit holds nothing the plan did not
+    # name and no edit in progress is overwritten.
+    for path in ${paths[@]+"${paths[@]}"}; do
+        if [[ -n "$(git -C "$repo_path" status --porcelain --untracked-files=all -- "$path")" ]]; then
+            log_error "Release file has uncommitted changes: $path"
+            return 1
+        fi
+    done
+
+    while IFS= read -r -d '' path && IFS= read -r -d '' old && IFS= read -r -d '' new; do
+        path="${path#./}"
+        rc=0
+        result=$(release_update_version_file "$repo_path" "$path" "$old" "$new") || rc=$?
+        if [[ $rc -ne 0 ]]; then
+            case "$rc" in
+                3) log_error "$path does not declare version $old" ;;
+                4) log_error "$path could declare $old in more than one place; refusing to guess" ;;
+                *) log_error "Cannot update $path" ;;
+            esac
+            release_restore_paths "$repo_path" "" ${changed[@]+"${changed[@]}"}
+            return 1
+        fi
+        if [[ "$result" == updated ]]; then
+            changed+=("$path")
+            if [[ "$(git -C "$repo_path" -c core.quotePath=false diff --numstat -- "$path")" != $'1\t1\t'"$path" ]]; then
+                log_error "Updating $path changed more than its version line"
+                release_restore_paths "$repo_path" "" "${changed[@]}"
+                return 1
+            fi
+        fi
+    done < <(run_with_input "$plan_json" jq -j '(.version_files // [])[] | .path, "\u0000", .old, "\u0000", .new, "\u0000"')
+
+    if [[ -n "$changelog" ]]; then
+        [[ -e "$repo_path/$changelog" ]] || created="$changelog"
+        if ! result=$(release_update_changelog "$repo_path" "$changelog" "$entry" "$version"); then
+            log_error "Cannot add the changelog entry to $changelog"
+            release_restore_paths "$repo_path" "$created" ${changed[@]+"${changed[@]}"} "$changelog"
+            return 1
+        fi
+        [[ "$result" == updated ]] && changed+=("$changelog")
+    fi
+
+    if [[ ${#changed[@]} -eq 0 ]]; then
+        git -C "$repo_path" rev-parse --verify HEAD
+        return
+    fi
+    if ! git -C "$repo_path" add -- "${changed[@]}" ||
+       ! git -C "$repo_path" commit --quiet --only -m "chore(release): $tag" -- "${changed[@]}" >/dev/null; then
+        log_error "Cannot commit the release files"
+        release_restore_paths "$repo_path" "$created" "${changed[@]}"
+        return 1
+    fi
+    if [[ "$(git -C "$repo_path" -c core.quotePath=false diff-tree --no-commit-id --name-only -r HEAD | LC_ALL=C sort -u)" != \
+          "$(printf '%s\n' "${changed[@]}" | LC_ALL=C sort -u)" ]]; then
+        log_error "The release commit does not contain exactly the planned release files"
+        return 1
+    fi
+    git -C "$repo_path" rev-parse --verify HEAD
+}
+
+# Run the plan's checks on a clean checkout of the release commit, so what
+# passes is exactly what the tag will name. A requested check that finds
+# nothing to run fails: the plan asked for evidence that ru cannot produce.
+release_run_checks() {
+    local repo_path="$1" commit="$2" checks_json="$3" root check result rc failed=0
+    local -a checks=()
+    mapfile -t checks < <(run_with_input "$checks_json" jq -r '.[] |
+        select(. == "tests" or . == "test" or . == "lint" or . == "secrets" or . == "secret-scan")')
+    [[ ${#checks[@]} -gt 0 ]] || return 0
+    root=$(mktemp_dir) || return 1
+    if ! git -C "$repo_path" worktree add --quiet --detach "$root/candidate" "$commit" >/dev/null 2>&1; then
+        log_error "Cannot check out the release commit to run its checks"
+        return 1
+    fi
+    for check in "${checks[@]}"; do
+        rc=0
+        case "$check" in
+            tests|test) result=$(run_test_gate "$root/candidate" "" "${AGENT_SWEEP_RELEASE_CHECK_TIMEOUT:-1800}") || rc=$? ;;
+            lint) result=$(run_lint_gate "$root/candidate" "") || rc=$? ;;
+            *)
+                # Scan every blob of the release commit. A scan of the clean
+                # checkout itself only sees its diff against HEAD, which is empty.
+                result=""
+                if GIT_INDEX_FILE="$root/secret-index" git -C "$repo_path" read-tree "$commit"; then
+                    result=$(run_secret_scan "$repo_path" candidate "$root/secret-index") || rc=$?
+                else
+                    rc=3
+                fi
+                ;;
+        esac
+        if [[ $rc -eq 0 ]]; then
+            log_info "Release check passed: $check"
+        else
+            log_error "Release check failed: $check ($(run_with_input "$result" jq -r '.reason // .output_summary // ((.findings // []) | join("; "))' 2>/dev/null))"
+            failed=1
+        fi
+    done
+    git -C "$repo_path" worktree remove --force "$root/candidate" >/dev/null 2>&1 || true
+    rm -rf -- "${root:?}"
+    return "$failed"
+}
+
+# Every receiver the branch publishes to must lack TAG or already hold the
+# expected tag object (an earlier run of this release pushed it).
+release_receivers_accept_tag() {
+    local repo_path="$1" tag="$2" expected_object="$3" target remote destination tip
+    target=$(get_commit_publication_target "$repo_path") || {
+        log_error "Cannot determine where the release branch publishes"
+        return 1
+    }
+    remote=$(run_with_input "$target" jq -r '.remote') || return 1
+    while IFS= read -r -d '' destination; do
+        if ! tip=$(run_commit_publication_transport "$repo_path" "$remote" "$destination" inspect-tag "refs/tags/$tag"); then
+            log_error "Cannot inspect the tags of a release receiver"
+            return 1
+        fi
+        tip="${tip%%$'\t'*}"
+        if [[ -n "$tip" && "$tip" != "$expected_object" ]]; then
+            log_error "A release receiver already has a different $tag; refusing to replace it"
+            return 1
+        fi
+    done < <(run_with_input "$target" jq -j '.urls[] | ., "\u0000"')
+}
+
+# Publish the release commit to its branch and the annotated tag beside it on
+# every receiver the branch publishes to, through the transport that binds
+# each push to the receiver whose history was inspected and scanned. A push a
+# receiver already reflects is not repeated.
+release_publish() {
+    local repo_path="$1" commit="$2" tag="$3" tag_object="$4"
+    local target remote ref destination tip branch_tip tag_tip output i
+    local -a destinations=() branch_tips=() tag_tips=() branch_push=()
+    target=$(get_commit_publication_target "$repo_path") || {
+        log_error "Cannot determine where the release branch publishes"
+        return 1
+    }
+    remote=$(run_with_input "$target" jq -r '.remote') || return 1
+    ref=$(run_with_input "$target" jq -r '.ref') || return 1
+    while IFS= read -r -d '' destination; do
+        destinations+=("$destination")
+    done < <(run_with_input "$target" jq -j '.urls[] | ., "\u0000"')
+
+    # Inspect and scan every receiver before publishing to any of them.
+    for i in "${!destinations[@]}"; do
+        destination="${destinations[i]}"
+        if ! tip=$(run_commit_publication_transport "$repo_path" "$remote" "$destination" inspect "$ref"); then
+            log_error "Cannot inspect a release receiver"
+            return 1
+        fi
+        branch_tip="${tip%%$'\t'*}"
+        branch_push[i]=true
+        if [[ "$branch_tip" == "$commit" ]]; then
+            branch_push[i]=false
+        elif [[ -n "$branch_tip" ]]; then
+            if ! run_commit_publication_transport "$repo_path" "$remote" "$destination" fetch "$ref" >/dev/null 2>&1; then
+                log_error "Cannot fetch the release branch from a receiver"
+                return 1
+            fi
+            if git -C "$repo_path" merge-base --is-ancestor "$commit" "$branch_tip"; then
+                branch_push[i]=false
+            elif ! git -C "$repo_path" merge-base --is-ancestor "$branch_tip" "$commit"; then
+                log_error "The release would not fast-forward $ref on a receiver"
+                return 1
+            fi
+        fi
+        if [[ "${branch_push[i]}" == true ]] && ! scan_commit_publication "$repo_path" "$branch_tip" "$commit"; then
+            return 1
+        fi
+        if ! tip=$(run_commit_publication_transport "$repo_path" "$remote" "$destination" inspect-tag "refs/tags/$tag"); then
+            log_error "Cannot inspect the tags of a release receiver"
+            return 1
+        fi
+        tag_tip="${tip%%$'\t'*}"
+        if [[ -n "$tag_tip" && "$tag_tip" != "$tag_object" ]]; then
+            log_error "A release receiver already has a different $tag; refusing to replace it"
+            return 1
+        fi
+        branch_tips[i]="$branch_tip"
+        tag_tips[i]="$tag_tip"
+    done
+
+    for i in "${!destinations[@]}"; do
+        destination="${destinations[i]}"
+        if [[ "${branch_push[i]}" == true ]]; then
+            if ! output=$(run_commit_publication_transport "$repo_path" "$remote" "$destination" push \
+                "$ref" "$commit" "${branch_tips[i]}" 2>&1); then
+                log_error "Release branch push failed: $output"
+                return 1
+            fi
+            if ! tip=$(run_commit_publication_transport "$repo_path" "$remote" "$destination" inspect "$ref") ||
+               [[ "${tip%%$'\t'*}" != "$commit" ]]; then
+                log_error "A release receiver does not show the pushed release commit"
+                return 1
+            fi
+        fi
+        if [[ -z "${tag_tips[i]}" ]]; then
+            if ! output=$(run_commit_publication_transport "$repo_path" "$remote" "$destination" push \
+                "refs/tags/$tag" "$tag_object" "" "refs/tags/$tag" "$commit" 2>&1); then
+                log_error "Release tag push failed: $output"
+                return 1
+            fi
+        fi
+        if ! tip=$(run_commit_publication_transport "$repo_path" "$remote" "$destination" inspect-tag "refs/tags/$tag") ||
+           [[ "${tip%%$'\t'*}" != "$tag_object" ]]; then
+            log_error "A release receiver does not show the release tag $tag"
+            return 1
+        fi
+    done
+    log_info "Published $tag and its branch to ${#destinations[@]} receiver(s)"
+}
+
+# Create the GitHub release for a published tag, or find the one an earlier
+# run created, and confirm GitHub reports it for exactly this tag. Prints the
+# release URL.
+release_publish_github() {
+    local repo_path="$1" tag="$2" title="$3" body="$4" plan_json="$5" view output file
+    local -a gh_args=(release create "$tag" --verify-tag --title "$title")
+    if view=$(cd "$repo_path" && gh release view "$tag" --json tagName,url 2>/dev/null) &&
+       run_with_input "$view" jq -e --arg tag "$tag" '.tagName == $tag' >/dev/null 2>&1; then
+        log_info "GitHub release $tag already exists"
+    else
+        if [[ -n "$body" ]]; then
+            gh_args+=(--notes "$body")
+        else
+            gh_args+=(--generate-notes)
+        fi
+        while IFS= read -r file; do
+            [[ -n "$file" ]] || continue
+            if [[ -f "$repo_path/${file#./}" ]]; then
+                gh_args+=("$repo_path/${file#./}")
+            else
+                log_warn "Release asset not found, skipping: $file"
+            fi
+        done < <(run_with_input "$plan_json" jq -r '(.files // [])[]')
+        if ! output=$(cd "$repo_path" && gh "${gh_args[@]}" 2>&1); then
+            log_error "Failed to create GitHub release: $output"
+            return 1
+        fi
+        if ! view=$(cd "$repo_path" && gh release view "$tag" --json tagName,url 2>&1) ||
+           ! run_with_input "$view" jq -e --arg tag "$tag" '.tagName == $tag' >/dev/null 2>&1; then
+            log_error "GitHub does not report a release for $tag after creating it"
+            return 1
+        fi
+    fi
+    run_with_input "$view" jq -r '.url // empty'
+}
+
+# Wait until GitHub Actions has finished every run for the release commit.
+# Success needs at least one successful run and no run that failed.
+release_await_ci() {
+    local repo_path="$1" commit="$2" timeout="${AGENT_SWEEP_RELEASE_CI_TIMEOUT:-1800}" deadline runs
+    # Without a workflow nothing can ever run; waiting out the timeout would
+    # only delay the same failure.
+    if [[ -z "$(git -C "$repo_path" ls-tree --name-only "$commit" .github/workflows/ 2>/dev/null)" ]]; then
+        log_error "CI was requested, but the release commit has no .github/workflows to run"
+        return 1
+    fi
+    deadline=$(( $(date +%s) + timeout ))
+    while true; do
+        if ! runs=$(cd "$repo_path" && gh run list --commit "$commit" --limit 100 --json name,status,conclusion 2>&1) ||
+           ! run_with_input "$runs" jq -e 'type == "array"' >/dev/null 2>&1; then
+            log_error "Cannot read the CI runs of the release commit: $runs"
+            return 1
+        fi
+        if run_with_input "$runs" jq -e 'length > 0 and all(.[]; .status == "completed")' >/dev/null; then
+            if run_with_input "$runs" jq -e 'any(.[]; .conclusion == "success") and
+                all(.[]; .conclusion == "success" or .conclusion == "skipped" or .conclusion == "neutral")' >/dev/null; then
+                log_info "Release CI passed"
+                return 0
+            fi
+            log_error "Release CI failed: $(run_with_input "$runs" jq -r '[.[] | select(.conclusion != "success" and
+                .conclusion != "skipped" and .conclusion != "neutral") | "\(.name)=\(.conclusion)"] | join(", ")')"
+            return 1
+        fi
+        if (( $(date +%s) >= deadline )); then
+            log_error "Release CI did not finish within ${timeout}s"
+            return 1
+        fi
+        sleep "${AGENT_SWEEP_RELEASE_CI_POLL_SECONDS:-15}"
+    done
+}
+
+# Download the release's assets and check each against a published SHA-256,
+# from a combined SHA256SUMS or checksums file or a per-asset .sha256 file.
+# Every asset that is not itself a checksum file must be covered and match.
+release_verify_checksums() {
+    local repo_path="$1" tag="$2" dir output asset name hash listed actual checked=0
+    local -A expected=()
+    local -a assets=()
+    dir=$(mktemp_dir) || return 1
+    if ! output=$(cd "$repo_path" && gh release download "$tag" --dir "$dir" 2>&1); then
+        log_error "Cannot download the assets of $tag: $output"
+        rm -rf -- "${dir:?}"
+        return 1
+    fi
+    for asset in "$dir"/*; do
+        [[ -f "$asset" ]] && assets+=("${asset##*/}")
+    done
+    for name in ${assets[@]+"${assets[@]}"}; do
+        case "$name" in
+            # Signatures verify other assets and are not listed in checksums.
+            *.minisig|*.sig|*.asc) ;;
+            *.sha256)
+                hash="" listed=""
+                read -r hash listed < "$dir/$name" || [[ -n "$hash" ]]
+                listed="${listed#\*}"
+                [[ -n "$listed" ]] || listed="${name%.sha256}"
+                [[ -n "$hash" ]] && expected["${listed##*/}"]="$hash"
+                ;;
+            SHA256SUMS*|*CHECKSUMS*|*checksums*.txt)
+                while read -r hash listed || [[ -n "$hash" ]]; do
+                    listed="${listed#\*}"
+                    [[ -n "$hash" && -n "$listed" ]] && expected["${listed##*/}"]="$hash"
+                done < "$dir/$name"
+                ;;
+        esac
+    done
+    for name in ${assets[@]+"${assets[@]}"}; do
+        case "$name" in *.minisig|*.sig|*.asc|*.sha256|SHA256SUMS*|*CHECKSUMS*|*checksums*.txt) continue ;; esac
+        if [[ -z "${expected[$name]:-}" ]]; then
+            log_error "Release asset $name has no published checksum"
+            rm -rf -- "${dir:?}"
+            return 1
+        fi
+        if command -v sha256sum &>/dev/null; then
+            actual=$(sha256sum "$dir/$name") || actual=""
+        else
+            actual=$(shasum -a 256 "$dir/$name") || actual=""
+        fi
+        actual="${actual%% *}"
+        if [[ -z "$actual" || "${actual,,}" != "${expected[$name],,}" ]]; then
+            log_error "Release asset $name does not match its published checksum"
+            rm -rf -- "${dir:?}"
+            return 1
+        fi
+        checked=$((checked + 1))
+    done
+    rm -rf -- "${dir:?}"
+    if [[ $checked -eq 0 ]]; then
+        log_error "Release $tag has no assets whose checksums could be verified"
+        return 1
+    fi
+    log_info "Verified the checksums of $checked release asset(s)"
+}
+
 # Execute release plan after validation.
 # Args: $1=release_plan_json, $2=repo_path
-# Returns: 0=success, 1=failure
-# Side effects: Creates git tag, pushes to remote, creates GitHub release
+# Returns: 0=success (or no release requested or allowed), 1=failure
+# Side effects: commits version files and changelog, creates and publishes an
+# annotated tag and its branch, creates a GitHub release; records progress in
+# release_state_file
 execute_release_plan() {
     local plan_json="$1"
     local repo_path="$2"
@@ -3497,10 +6392,29 @@ execute_release_plan() {
         return 1
     fi
 
+    local strategy
+    strategy=$(get_release_strategy "$repo_path")
+    case "$strategy" in
+        never)
+            log_info "Release strategy is 'never', skipping release for $repo_path"
+            return 0
+            ;;
+        auto|gh-release|tag-only) ;;
+        *)
+            log_error "Unknown release strategy '$strategy' (expected never, auto, tag-only or gh-release)"
+            return 1
+            ;;
+    esac
+
     # Validate the plan first
+    RELEASE_PLAN_NO_RELEASE=false
     if ! validate_release_plan "$plan_json" "$repo_path"; then
         log_error "Release plan validation failed: ${VALIDATION_ERROR:-unknown error}"
         return 1
+    fi
+    if [[ "${RELEASE_PLAN_NO_RELEASE:-false}" == true ]]; then
+        log_info "Release plan requests no release for $repo_path"
+        return 0
     fi
 
     # Log any warnings
@@ -3510,129 +6424,116 @@ execute_release_plan() {
         log_warn "$warning"
     done
 
-    # Extract fields
-    local version tag_name title body
-    version=$(echo "$plan_json" | jq -r '.version // empty' 2>/dev/null)
-    tag_name=$(echo "$plan_json" | jq -r '.tag_name // empty' 2>/dev/null)
-    title=$(echo "$plan_json" | jq -r '.title // empty' 2>/dev/null)
-    body=$(echo "$plan_json" | jq -r '.body // empty' 2>/dev/null)
-
-    # Default tag_name to version if not specified
-    [[ -z "$tag_name" ]] && tag_name="$version"
-    # Ensure tag starts with v if version does
+    local version tag_name title body entry checks_json plain_version
+    version=$(run_with_input "$plan_json" jq -r '.version // empty') || return 1
+    tag_name=$(run_with_input "$plan_json" jq -r '.tag // .tag_name // empty') || return 1
+    title=$(run_with_input "$plan_json" jq -r '.title // empty') || return 1
+    entry=$(run_with_input "$plan_json" jq -r '.changelog_entry // empty') || return 1
+    body=$(run_with_input "$plan_json" jq -r '.body // .changelog_entry // empty') || return 1
+    checks_json=$(run_with_input "$plan_json" jq -c '.checks // []') || return 1
+    plain_version="${version#v}"
+    [[ -n "$tag_name" ]] || tag_name="$version"
     [[ "$version" == v* && "$tag_name" != v* ]] && tag_name="v$tag_name"
-
-    # Default title to tag_name if not specified
-    [[ -z "$title" ]] && title="Release $tag_name"
-
-    # Check release strategy
-    local strategy
-    strategy=$(get_release_strategy "$repo_path")
-    case "$strategy" in
-        never)
-            log_info "Release strategy is 'never', skipping release for $repo_path"
-            return 0
-            ;;
-        tag-only)
-            log_info "Release strategy is 'tag-only', will create tag but no GitHub release"
-            ;;
-    esac
-
-    # Step 1: Create git tag locally
-    log_info "Creating tag: $tag_name"
-    local tag_output tag_exit
-    if tag_output=$(git -C "$repo_path" tag -a "$tag_name" -m "$title" 2>&1); then
-        tag_exit=0
-    else
-        tag_exit=$?
+    [[ -n "$title" ]] || title="Release $tag_name"
+    if [[ "$strategy" == tag-only ]]; then
+        log_info "Release strategy is 'tag-only', will create tag but no GitHub release"
     fi
 
-    if [[ $tag_exit -ne 0 ]]; then
-        log_error "Failed to create tag: $tag_output"
+    # Refuse what cannot finish before anything changes.
+    if [[ "$strategy" == tag-only ]] && run_with_input "$checks_json" jq -e 'index(["checksums"]) != null' >/dev/null; then
+        log_error "Release checksums need a GitHub release, which the tag-only strategy does not create"
         return 1
     fi
-
-    # Step 2: Push tag to origin
-    log_info "Pushing tag to origin..."
-    local push_output push_exit
-    if push_output=$(git -C "$repo_path" push origin "$tag_name" 2>&1); then
-        push_exit=0
-    else
-        push_exit=$?
-    fi
-
-    if [[ $push_exit -ne 0 ]]; then
-        log_error "Failed to push tag: $push_output"
-        # Cleanup: delete local tag
-        git -C "$repo_path" tag -d "$tag_name" 2>/dev/null || true
-        return 1
-    fi
-
-    # If tag-only strategy, we're done
-    if [[ "$strategy" == "tag-only" ]]; then
-        log_info "Tag $tag_name created and pushed successfully"
-        return 0
-    fi
-
-    # Step 3: Check gh CLI availability
     if ! command -v gh &>/dev/null; then
-        log_warn "gh CLI not available, cannot create GitHub release"
-        log_info "Tag $tag_name created and pushed, but GitHub release skipped"
-        return 0
+        if [[ "$strategy" == gh-release ]] ||
+           run_with_input "$checks_json" jq -e 'any(.[]; . == "ci" or . == "checksums")' >/dev/null; then
+            log_error "gh is required for this release (strategy $strategy, checks $checks_json) but is not installed"
+            return 1
+        fi
     fi
-
-    # Step 4: Create GitHub release
-    log_info "Creating GitHub release..."
-    local -a gh_args=("release" "create" "$tag_name")
-    gh_args+=("--title" "$title")
-
-    if [[ -n "$body" ]]; then
-        gh_args+=("--notes" "$body")
-    else
-        gh_args+=("--generate-notes")
-    fi
-
-    # Add release assets
-    local -a files=()
-    local files_json
-    files_json=$(echo "$plan_json" | jq -c '.files // []' 2>/dev/null || echo "[]")
-    if [[ "$files_json" != "[]" ]]; then
-        mapfile -t files < <(echo "$files_json" | jq -r '.[]' 2>/dev/null)
-        for file in "${files[@]}"; do
-            [[ -z "$file" ]] && continue
-            local asset_path="$repo_path/${file#./}"
-            if [[ -f "$asset_path" ]]; then
-                gh_args+=("$asset_path")
-            else
-                log_warn "Release asset not found, skipping: $file"
-            fi
-        done
-    fi
-
-    # Execute gh release create
-    local gh_output gh_exit
-    if gh_output=$(cd "$repo_path" && gh "${gh_args[@]}" 2>&1); then
-        gh_exit=0
-    else
-        gh_exit=$?
-    fi
-
-    if [[ $gh_exit -ne 0 ]]; then
-        log_error "Failed to create GitHub release: $gh_output"
-        # Note: We don't delete the tag here since it's already pushed
-        # The user can retry or manually create the release
+    if ! git -C "$repo_path" symbolic-ref --quiet HEAD >/dev/null; then
+        log_error "A release needs a checked-out branch; HEAD is detached"
         return 1
     fi
 
-    # Extract release URL from output
-    local release_url
-    release_url=$(echo "$gh_output" | grep -oE 'https://github.com/[^[:space:]]+' | head -1)
-    if [[ -n "$release_url" ]]; then
-        log_info "Release created: $release_url"
+    local state_file tag_object="" commit="" output
+    state_file=$(release_state_file "$repo_path" "$tag_name") || return 1
+    if tag_object=$(git -C "$repo_path" rev-parse --verify --quiet "refs/tags/$tag_name"); then
+        # validate_release_plan accepted the tag only because an unfinished
+        # run of this release recorded creating it.
+        commit=$(jq -r '.commit // empty' "$state_file") || return 1
+        if [[ -z "$commit" || "$(git -C "$repo_path" rev-parse --verify --quiet "refs/tags/$tag_name^{commit}")" != "$commit" ]]; then
+            log_error "Tag $tag_name does not name the recorded release commit"
+            return 1
+        fi
+        log_info "Resuming release $tag_name of $commit"
     else
-        log_info "Release $tag_name created successfully"
+        tag_object=""
+    fi
+    release_receivers_accept_tag "$repo_path" "$tag_name" "$tag_object" || return 1
+
+    if [[ -z "$commit" ]]; then
+        commit=$(release_prepare_commit "$repo_path" "$plan_json" "$tag_name" "$plain_version" "$entry") || return 1
+        release_state_set "$state_file" '.tag = $tag | .version = $version | .commit = $commit | .complete = false' \
+            --arg tag "$tag_name" --arg version "$version" --arg commit "$commit" || return 1
     fi
 
+    if ! jq -e --arg commit "$commit" '.steps.checks == {commit: $commit, result: "passed"}' "$state_file" >/dev/null 2>&1; then
+        if ! release_run_checks "$repo_path" "$commit" "$checks_json"; then
+            release_state_set "$state_file" '.steps.checks = {commit: $commit, result: "failed"}' --arg commit "$commit" || true
+            log_error "Release checks failed; release commit $commit stays local and unpublished"
+            return 1
+        fi
+        release_state_set "$state_file" '.steps.checks = {commit: $commit, result: "passed"}' --arg commit "$commit" || return 1
+    fi
+
+    if [[ -z "$tag_object" ]]; then
+        log_info "Creating tag: $tag_name"
+        if ! output=$(git -C "$repo_path" tag -a "$tag_name" -m "$title" "$commit" 2>&1); then
+            log_error "Failed to create tag: $output"
+            return 1
+        fi
+        tag_object=$(git -C "$repo_path" rev-parse --verify "refs/tags/$tag_name") || return 1
+        release_state_set "$state_file" '.tag_object = $object' --arg object "$tag_object" || return 1
+    fi
+
+    if ! release_publish "$repo_path" "$commit" "$tag_name" "$tag_object"; then
+        release_state_set "$state_file" '.steps.publish = "failed"' || true
+        return 1
+    fi
+    release_state_set "$state_file" '.steps.publish = "done"' || return 1
+
+    if [[ "$strategy" != tag-only ]]; then
+        if ! command -v gh &>/dev/null; then
+            log_warn "gh CLI not available; $tag_name is published but no GitHub release was created"
+        else
+            local release_url
+            if ! release_url=$(release_publish_github "$repo_path" "$tag_name" "$title" "$body" "$plan_json"); then
+                release_state_set "$state_file" '.steps.github_release = "failed"' || true
+                return 1
+            fi
+            release_state_set "$state_file" '.steps.github_release = $url' --arg url "$release_url" || return 1
+            log_info "Release created: ${release_url:-$tag_name}"
+        fi
+    fi
+
+    if run_with_input "$checks_json" jq -e 'index(["ci"]) != null' >/dev/null; then
+        if ! release_await_ci "$repo_path" "$commit"; then
+            release_state_set "$state_file" '.steps.ci = "failed"' || true
+            return 1
+        fi
+        release_state_set "$state_file" '.steps.ci = "passed"' || return 1
+    fi
+    if run_with_input "$checks_json" jq -e 'index(["checksums"]) != null' >/dev/null; then
+        if ! release_verify_checksums "$repo_path" "$tag_name"; then
+            release_state_set "$state_file" '.steps.checksums = "failed"' || true
+            return 1
+        fi
+        release_state_set "$state_file" '.steps.checksums = "verified"' || return 1
+    fi
+
+    release_state_set "$state_file" '.complete = true' || return 1
+    log_info "Release $tag_name of $commit is complete"
     return 0
 }
 
@@ -3850,8 +6751,8 @@ except Exception as e:
             local skip_arr deny_arr
             skip_arr=$(echo "$py_output" | python3 -c "import sys,json; d=json.load(sys.stdin); print('\n'.join(d.get('skip_phases',[])))" 2>/dev/null)
             deny_arr=$(echo "$py_output" | python3 -c "import sys,json; d=json.load(sys.stdin); print('\n'.join(d.get('denylist_extra',[])))" 2>/dev/null)
-            [[ -n "$skip_arr" ]] && mapfile -t AGENT_SWEEP_SKIP_PHASES <<< "$skip_arr"
-            [[ -n "$deny_arr" ]] && mapfile -t AGENT_SWEEP_DENYLIST_EXTRA_LOCAL <<< "$deny_arr"
+            [[ -n "$skip_arr" ]] && run_with_input "$skip_arr" mapfile -t AGENT_SWEEP_SKIP_PHASES
+            [[ -n "$deny_arr" ]] && run_with_input "$deny_arr" mapfile -t AGENT_SWEEP_DENYLIST_EXTRA_LOCAL
         fi
     elif ! $is_yaml && command -v jq &>/dev/null; then
         # jq for JSON
@@ -3904,8 +6805,8 @@ except Exception as e:
             local skip_arr deny_arr
             skip_arr=$(echo "$py_output" | python3 -c "import sys,json; d=json.load(sys.stdin); print('\n'.join(d.get('skip_phases',[])))" 2>/dev/null)
             deny_arr=$(echo "$py_output" | python3 -c "import sys,json; d=json.load(sys.stdin); print('\n'.join(d.get('denylist_extra',[])))" 2>/dev/null)
-            [[ -n "$skip_arr" ]] && mapfile -t AGENT_SWEEP_SKIP_PHASES <<< "$skip_arr"
-            [[ -n "$deny_arr" ]] && mapfile -t AGENT_SWEEP_DENYLIST_EXTRA_LOCAL <<< "$deny_arr"
+            [[ -n "$skip_arr" ]] && run_with_input "$skip_arr" mapfile -t AGENT_SWEEP_SKIP_PHASES
+            [[ -n "$deny_arr" ]] && run_with_input "$deny_arr" mapfile -t AGENT_SWEEP_DENYLIST_EXTRA_LOCAL
         fi
     fi
     # Apply CLI override (if provided)
@@ -4298,11 +7199,11 @@ save_agent_sweep_state() {
         # Use ${arr[@]+"${arr[@]}"} pattern for Bash 4.0-4.3 empty array safety
         completed_json=$(printf '%s\n' ${COMPLETED_REPOS[@]+"${COMPLETED_REPOS[@]}"} 2>/dev/null | jq -R . | jq -s . 2>/dev/null || echo '[]')
     elif command -v python3 &>/dev/null; then
-        completed_json=$(python3 -c "
+        completed_json=$(run_with_input "$(printf '%s\n' ${COMPLETED_REPOS[@]+"${COMPLETED_REPOS[@]}"} 2>/dev/null)" python3 -c "
 import json, sys
 repos = [line.strip() for line in sys.stdin if line.strip()]
 print(json.dumps(repos))
-" <<<"$(printf '%s\n' ${COMPLETED_REPOS[@]+"${COMPLETED_REPOS[@]}"} 2>/dev/null)" 2>/dev/null || echo '[]')
+" 2>/dev/null || echo '[]')
     else
         # Fallback: manual JSON array construction
         local first=true item
@@ -4330,20 +7231,19 @@ print(json.dumps(repos))
     current_repo_escaped=$(json_escape "$SWEEP_CURRENT_REPO")
 
     # Write state atomically
-    cat > "$tmp_file" <<EOF
-{
-  "run_id": "$run_id_escaped",
-  "status": "$status",
-  "started_at": "$(date -Iseconds 2>/dev/null || date -u +%Y-%m-%dT%H:%M:%SZ)",
-  "with_release": $with_release_json,
-  "repos_completed": $completed_json,
-  "current_repo": "$current_repo_escaped",
-  "current_phase": $current_phase,
-  "success_count": $success_count,
-  "fail_count": $fail_count,
-  "skip_count": $skip_count
+    printf '{
+  "run_id": "%s",
+  "status": "%s",
+  "started_at": "%s",
+  "with_release": %s,
+  "repos_completed": %s,
+  "current_repo": "%s",
+  "current_phase": %s,
+  "success_count": %s,
+  "fail_count": %s,
+  "skip_count": %s
 }
-EOF
+' "$run_id_escaped" "$status" "$(date -Iseconds 2>/dev/null || date -u +%Y-%m-%dT%H:%M:%SZ)" "$with_release_json" "$completed_json" "$current_repo_escaped" "$current_phase" "$success_count" "$fail_count" "$skip_count" > "$tmp_file"
 
     mv "$tmp_file" "$state_file"
     log_verbose "Saved agent-sweep state: $status"
@@ -4407,7 +7307,7 @@ load_agent_sweep_state() {
         elif command -v python3 &>/dev/null; then
             while IFS= read -r repo; do
                 [[ -n "$repo" ]] && COMPLETED_REPOS+=("$repo")
-            done < <(python3 -c "import json,sys; [print(r) for r in json.loads(sys.stdin.read())]" <<<"$completed_json" 2>/dev/null)
+            done < <(run_with_input "$completed_json" python3 -c "import json,sys; [print(r) for r in json.loads(sys.stdin.read())]" 2>/dev/null)
         else
             log_warn "Cannot parse completed repos: neither jq nor python3 available"
             log_warn "Resume may re-process already completed repositories"
@@ -4558,25 +7458,16 @@ agent_sweep_backoff_active() {
     [[ "$pause_until" -gt "$now" ]]
 }
 
-# mktemp compatibility: BSD (macOS) mktemp requires a template or -t.
+# An explicit template makes GNU and BSD mktemp both honor TMPDIR; macOS
+# mktemp without one ignores TMPDIR and uses the per-user temp directory.
 mktemp_file() {
-    local tmp
-    if tmp=$(mktemp 2>/dev/null); then
-        printf '%s\n' "$tmp"
-        return 0
-    fi
-    tmp=$(mktemp -t ru 2>/dev/null) || return 1
-    printf '%s\n' "$tmp"
+    local dir="${TMPDIR:-/tmp}"
+    mktemp "${dir%/}/ru.XXXXXXXXXX" 2>/dev/null
 }
 
 mktemp_dir() {
-    local tmp
-    if tmp=$(mktemp -d 2>/dev/null); then
-        printf '%s\n' "$tmp"
-        return 0
-    fi
-    tmp=$(mktemp -d -t ru 2>/dev/null) || return 1
-    printf '%s\n' "$tmp"
+    local dir="${TMPDIR:-/tmp}"
+    mktemp -d "${dir%/}/ru.XXXXXXXXXX" 2>/dev/null
 }
 
 # Expand a leading "~" (bash doesn't expand tildes in variables)
@@ -4618,20 +7509,20 @@ json_get_field() {
     # Best: jq (most reliable, handles all JSON types correctly)
     if command -v jq &>/dev/null; then
         # Note: Can't use `// empty` as it treats false as falsy
-        jq -r --arg f "$field" '
+        run_with_input "$json" jq -r --arg f "$field" '
             if has($f) then
                 .[$f] | if type == "null" then empty
                         elif type == "boolean" then (if . then "true" else "false" end)
                         else .
                         end
             else empty end
-        ' <<<"$json" 2>/dev/null
+        ' 2>/dev/null
         return 0
     fi
 
     # Fallback: python3 (widely available, handles complex JSON)
     if command -v python3 &>/dev/null; then
-        python3 -c "
+        run_with_input "$json" python3 -c "
 import json, sys
 try:
     data = json.loads(sys.stdin.read())
@@ -4648,13 +7539,13 @@ try:
         print(val)
 except:
     pass
-" "$field" <<<"$json" 2>/dev/null
+" "$field" 2>/dev/null
         return 0
     fi
 
     # Fallback: perl with JSON::PP (often available on Linux)
     if command -v perl &>/dev/null && perl -MJSON::PP -e1 2>/dev/null; then
-        perl -MJSON::PP -e '
+        run_with_input "$json" perl -MJSON::PP -e '
             my $field = shift;
             local $/; my $json = <STDIN>;
             my $data = eval { decode_json($json) };
@@ -4664,7 +7555,80 @@ except:
             if (ref($val)) { print encode_json($val); }
             elsif (JSON::PP::is_bool($val)) { print $val ? "true" : "false"; }
             else { print $val; }
-        ' "$field" <<<"$json" 2>/dev/null
+        ' "$field" 2>/dev/null
+        return 0
+    fi
+
+    # Fallback: pure perl-base top-level RFC 8259 JSON object extractor (no modules)
+    if command -v perl &>/dev/null; then
+        run_with_input "$json" perl -e '
+            my $target = shift;
+            local $/; my $s = <STDIN>; exit 0 unless defined $s;
+            my $ws = qr/[ \t\r\n]*/;
+            my ($val, $obj, $arr, $str, $unesc);
+            $unesc = sub {
+                my ($raw) = @_;
+                $raw =~ s/\A"|"\z//g;
+                $raw =~ s/\\(["\\\/bfnrt]|u[0-9a-fA-F]{4})/
+                    $1 eq "n" ? "\n" : $1 eq "r" ? "\r" : $1 eq "t" ? "\t" :
+                    $1 eq "b" ? "\b" : $1 eq "f" ? "\f" :
+                    substr($1, 0, 1) eq "u" ? chr(hex(substr($1, 1))) : $1
+                /ge;
+                return $raw;
+            };
+            $str = sub { $s =~ /\G"(?:[^"\\\x00-\x1f]|\\(?:["\\\/bfnrt]|u[0-9a-fA-F]{4}))*"/gc };
+            $arr = sub {
+                $s =~ /\G\[$ws/gc or return 0;
+                return 1 if $s =~ /\G\]/gc;
+                while (1) {
+                    $val->() or return 0;
+                    $s =~ /\G$ws/gc;
+                    return 1 if $s =~ /\G\]/gc;
+                    $s =~ /\G,$ws/gc or return 0;
+                }
+            };
+            $obj = sub {
+                $s =~ /\G\{$ws/gc or return 0;
+                return 1 if $s =~ /\G\}/gc;
+                while (1) {
+                    $str->() or return 0;
+                    $s =~ /\G$ws:$ws/gc or return 0;
+                    $val->() or return 0;
+                    $s =~ /\G$ws/gc;
+                    return 1 if $s =~ /\G\}/gc;
+                    $s =~ /\G,$ws/gc or return 0;
+                }
+            };
+            $val = sub {
+                $s =~ /\G$ws/gc;
+                my $c = substr($s, pos($s) // 0, 1);
+                return $str->() if $c eq "\"";
+                return $obj->() if $c eq "{";
+                return $arr->() if $c eq "[";
+                return 1 if $s =~ /\G(?:true|false|null|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)/gc;
+                return 0;
+            };
+            $s =~ /\G$ws\{$ws/gc or exit 0;
+            exit 0 if $s =~ /\G\}/gc;
+            while (1) {
+                my $ks = pos($s) // 0;
+                $str->() or exit 0;
+                my $key = $unesc->(substr($s, $ks, pos($s) - $ks));
+                $s =~ /\G$ws:$ws/gc or exit 0;
+                my $vs = pos($s) // 0;
+                $val->() or exit 0;
+                my $raw = substr($s, $vs, pos($s) - $vs);
+                if ($key eq $target) {
+                    if ($raw eq "null") { exit 0; }
+                    elsif (substr($raw, 0, 1) eq "\"") { print $unesc->($raw); }
+                    else { print $raw; }
+                    exit 0;
+                }
+                $s =~ /\G$ws/gc;
+                exit 0 if $s =~ /\G\}/gc;
+                $s =~ /\G,$ws/gc or exit 0;
+            }
+        ' "$field" 2>/dev/null
         return 0
     fi
 
@@ -4672,7 +7636,7 @@ except:
     # WARNING: This is fragile and won't handle nested objects, arrays,
     # escaped quotes, or boolean/numeric types correctly. Use with caution.
     local result
-    result=$(sed -nE 's/.*"'"$field"'"[[:space:]]*:[[:space:]]*"([^"\\]*(\\.[^"\\]*)*)".*/\1/p' <<<"$json" | head -n1)
+    result=$(run_with_input "$json" sed -nE 's/.*"'"$field"'"[[:space:]]*:[[:space:]]*"([^"\\]*(\\.[^"\\]*)*)".*/\1/p' | head -n1)
     if [[ -n "$result" ]]; then
         printf '%s\n' "$result"
         return 0
@@ -4680,7 +7644,7 @@ except:
 
     # Try simple arrays first: extract ["item1","item2"] as-is (bd-kgg5)
     # This must come before unquoted values to avoid partial array matching
-    result=$(sed -nE 's/.*"'"$field"'"[[:space:]]*:[[:space:]]*(\[[^]]*\]).*/\1/p' <<<"$json" | head -n1)
+    result=$(run_with_input "$json" sed -nE 's/.*"'"$field"'"[[:space:]]*:[[:space:]]*(\[[^]]*\]).*/\1/p' | head -n1)
     if [[ -n "$result" ]]; then
         printf '%s\n' "$result"
         return 0
@@ -4688,7 +7652,7 @@ except:
 
     # Try unquoted values (numbers, booleans)
     # Note: [^],}] puts ] first in negated class for correct literal matching
-    result=$(sed -nE 's/.*"'"$field"'"[[:space:]]*:[[:space:]]*([^],}]+).*/\1/p' <<<"$json" | head -n1 | tr -d '[:space:]')
+    result=$(run_with_input "$json" sed -nE 's/.*"'"$field"'"[[:space:]]*:[[:space:]]*([^],}]+).*/\1/p' | head -n1 | tr -d '[:space:]')
     [[ -n "$result" ]] && printf '%s\n' "$result"
     return 0
 }
@@ -4765,17 +7729,19 @@ retry_with_backoff() {
 
     while (( attempt <= max_attempts )); do
         if [[ "$capture_mode" == "stdout" ]]; then
-            if output=$("$@" 2>/dev/null); then
+            if output=$("$@"); then
                 printf '%s' "$output"
                 return 0
+            else
+                exit_code=$?
             fi
-            exit_code=$?
         else
             if output=$("$@" 2>&1); then
                 printf '%s' "$output"
                 return 0
+            else
+                exit_code=$?
             fi
-            exit_code=$?
         fi
 
         if (( attempt >= max_attempts )); then
@@ -4812,6 +7778,7 @@ write_result() {
     local duration="${4:-}"
     local message="${5:-}"
     local local_path="${6:-}"  # Optional: full local path for accurate reporting
+    local details="${7:-}"  # Optional: already encoded command-specific fields
 
     if [[ -n "$RESULTS_FILE" ]]; then
         # Escape all string fields for JSON safety
@@ -4830,6 +7797,17 @@ write_result() {
         ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
         printf -v line '{"repo":"%s","path":"%s","action":"%s","status":"%s","duration":%s,"message":"%s","timestamp":"%s"}\n' \
             "$safe_repo" "$safe_path" "$safe_action" "$safe_status" "$duration_num" "$safe_message" "$ts"
+        if [[ -n "$details" ]]; then
+            # Internal callers encode escaped strings and numeric Git counts.
+            # Append those fields without adding a jq dependency to sync.
+            if [[ "$details" != \{*\} ]]; then
+                log_error "Invalid result details for $repo_name"
+                return 1
+            fi
+            line="${line%$'\n'}"
+            line="${line%\}},${details#\{}"
+            line+=$'\n'
+        fi
 
         # Multiple processes may append concurrently (parallel sync); guard writes.
         if [[ -n "${RESULTS_LOCK_DIR:-}" ]]; then
@@ -4962,14 +7940,9 @@ emit_structured() {
         return 0
     fi
 
-    if ! declare -f toon_encode >/dev/null 2>&1; then
-        log_warn "toon.sh not available; falling back to JSON"
-        printf '%s\n' "$json_str"
-        return 0
-    fi
-
-    if ! toon_available >/dev/null 2>&1; then
-        log_warn "tru not available; falling back to JSON"
+    if ! declare -F toon_encode >/dev/null 2>&1 || ! toon_available >/dev/null 2>&1; then
+        log_warn "No TOON encoder (toon or tru from toon_rust) found; falling back to JSON"
+        json_str="${json_str/\"output_format\": \"toon\"/\"output_format\": \"json\"}"
         printf '%s\n' "$json_str"
         return 0
     fi
@@ -4981,6 +7954,7 @@ emit_structured() {
     fi
 
     log_warn "TOON encode failed; falling back to JSON"
+    json_str="${json_str/\"output_format\": \"toon\"/\"output_format\": \"json\"}"
     printf '%s\n' "$json_str"
     return 0
 }
@@ -5005,7 +7979,188 @@ build_json_envelope() {
     fi
 
     printf '{\n  "generated_at": "%s",\n  "version": "%s",\n  "output_format": "%s",\n  "command": "%s",\n  "data": %s%s\n}\n' \
-        "$timestamp" "$VERSION" "${OUTPUT_FORMAT:-json}" "$cmd_name" "$data_json" "$meta_field"
+        "$timestamp" "$VERSION" "${OUTPUT_FORMAT:-json}" "$(json_escape "$cmd_name")" "$data_json" "$meta_field"
+}
+
+# Run an advanced workflow with one structured stdout document. Its existing
+# payload remains under data; conversion happens after the exit status is known.
+# Text mode keeps the direct command execution path.
+run_structured_workflow() {
+    local cmd_name="$1" workflow="$2"
+    if [[ "$JSON_OUTPUT" != true && "$cmd_name" != robot-docs ]]; then
+        "$workflow"
+        return $?
+    fi
+    [[ "$OUTPUT_FORMAT" != text ]] || OUTPUT_FORMAT=json
+    local payload code=0 requested_format="$OUTPUT_FORMAT" capture_file
+    if ! capture_file=$(mktemp_file); then
+        emit_structured "$(build_json_envelope "$cmd_name" '{"error":{"reason":"capture_failed"}}' '{"exit_code":3}')"
+        return 3
+    fi
+    local previous_int previous_term worker_pid interrupted=false
+    previous_int=$(trap -p INT)
+    previous_term=$(trap -p TERM)
+    # Explicit stdin preserves interactive approval under structured capture;
+    # Bash otherwise gives an asynchronous command /dev/null as standard input.
+    ( OUTPUT_FORMAT=json "$workflow" ) <&0 > "$capture_file" &
+    worker_pid="${!:-}"
+    if [[ ! "$worker_pid" =~ ^[1-9][0-9]*$ ]]; then
+        emit_structured "$(build_json_envelope "$cmd_name" '{"error":{"reason":"worker_identity_failed"}}' '{"exit_code":3}')"
+        return 3
+    fi
+    # Forward only to this dispatcher's child. Existing workflow handlers save
+    # checkpoints and clean up their own review/sweep sessions.
+    trap 'interrupted=true; kill -TERM "$worker_pid" 2>/dev/null || true' INT TERM
+    if wait "$worker_pid"; then code=0; else code=$?; fi
+    if [[ "$interrupted" == true ]]; then
+        wait "$worker_pid" || true
+        code=5
+    fi
+    trap - INT TERM
+    [[ -z "$previous_int" ]] || eval "$previous_int"
+    [[ -z "$previous_term" ]] || eval "$previous_term"
+    if ! payload=$(cat "$capture_file"); then
+        log_error "$cmd_name output capture could not be read"
+        payload='{"error":{"reason":"capture_read_failed"}}'
+        code=3
+    fi
+    rm -f -- "$capture_file"
+    if [[ -z "$payload" ]]; then
+        if [[ "$code" -eq 0 ]]; then
+            case "$cmd_name" in
+                ai-sync) payload='{"total":0,"succeeded":0,"failed":0,"repos":[]}' ;;
+                dep-update) payload='{"processed":0,"updated":0,"failed":0,"skipped":0,"results":[]}' ;;
+                *) payload='{"status":"success"}' ;;
+            esac
+        else
+            payload=$(printf '{"error":{"reason":"command_failed","code":%d}}' "$code")
+        fi
+    elif ! structured_payload_is_object "$payload"; then
+        log_error "$cmd_name produced invalid structured output"
+        payload=$(printf '{"error":{"reason":"invalid_structured_output","command_exit_code":%d}}' "$code")
+        [[ "$code" -ne 0 ]] || code=3
+    fi
+    # Preserve workflows that already emit an envelope, without nesting it.
+    local generated_at data_json meta_json
+    generated_at=$(json_get_field "$payload" generated_at)
+    if [[ -n "$generated_at" ]]; then
+        data_json=$(json_get_field "$payload" data)
+        meta_json=$(json_get_field "$payload" _meta)
+        if [[ -n "$meta_json" ]] && command -v jq >/dev/null 2>&1; then
+            meta_json=$(run_with_input "$meta_json" jq -c --argjson code "$code" '. + {exit_code:$code}')
+        elif [[ -n "$meta_json" ]] && command -v python3 >/dev/null 2>&1; then
+            meta_json=$(run_with_input "$meta_json" python3 -c 'import json,sys; meta=json.load(sys.stdin); meta["exit_code"]=int(sys.argv[1]); print(json.dumps(meta))' "$code")
+        elif [[ -n "$meta_json" ]] && command -v perl >/dev/null 2>&1; then
+            meta_json=$(run_with_input "$meta_json" perl -e '
+                my $code = int(shift);
+                local $/; my $s = <STDIN>;
+                defined $s or do { print "{\"exit_code\":$code}"; exit 0; };
+                my $ws = qr/[ \t\r\n]*/;
+                my ($val, $obj, $arr, $str);
+                $str = sub { $s =~ /\G"(?:[^"\\\x00-\x1f]|\\(?:["\\\/bfnrt]|u[0-9a-fA-F]{4}))*"/gc };
+                $arr = sub {
+                    $s =~ /\G\[$ws/gc or return 0;
+                    return 1 if $s =~ /\G\]/gc;
+                    while (1) { $val->() or return 0; $s =~ /\G$ws/gc; return 1 if $s =~ /\G\]/gc; $s =~ /\G,$ws/gc or return 0; }
+                };
+                $obj = sub {
+                    $s =~ /\G\{$ws/gc or return 0;
+                    return 1 if $s =~ /\G\}/gc;
+                    while (1) { $str->() or return 0; $s =~ /\G$ws:$ws/gc or return 0; $val->() or return 0; $s =~ /\G$ws/gc; return 1 if $s =~ /\G\}/gc; $s =~ /\G,$ws/gc or return 0; }
+                };
+                $val = sub {
+                    $s =~ /\G$ws/gc;
+                    my $c = substr($s, pos($s) // 0, 1);
+                    return $str->() if $c eq "\"";
+                    return $obj->() if $c eq "{";
+                    return $arr->() if $c eq "[";
+                    return 1 if $s =~ /\G(?:true|false|null|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)/gc;
+                    return 0;
+                };
+                my @pairs;
+                if ($s =~ /\G$ws\{$ws/gc) {
+                    if ($s !~ /\G\}/gc) {
+                        while (1) {
+                            my $ks = pos($s) // 0;
+                            $str->() or do { @pairs = (); last; };
+                            my $kraw = substr($s, $ks, pos($s) - $ks);
+                            $s =~ /\G$ws:$ws/gc or do { @pairs = (); last; };
+                            my $vs = pos($s) // 0;
+                            $val->() or do { @pairs = (); last; };
+                            my $vraw = substr($s, $vs, pos($s) - $vs);
+                            push @pairs, [$kraw, $vraw] if $kraw ne "\"exit_code\"";
+                            $s =~ /\G$ws/gc;
+                            last if $s =~ /\G\}/gc;
+                            $s =~ /\G,$ws/gc or do { @pairs = (); last; };
+                        }
+                    }
+                }
+                push @pairs, ["\"exit_code\"", "$code"];
+                print "{", join(",", map { "$_->[0]:$_->[1]" } @pairs), "}";
+            ' "$code")
+        else
+            meta_json="{\"exit_code\":$code}"
+        fi
+    else
+        data_json="$payload"
+        meta_json="{\"exit_code\":$code}"
+    fi
+    OUTPUT_FORMAT="$requested_format"
+    [[ "$OUTPUT_FORMAT" != text ]] || OUTPUT_FORMAT=json
+    emit_structured "$(build_json_envelope "$cmd_name" "$data_json" "$meta_json")"
+    return "$code"
+}
+
+structured_payload_is_object() {
+    local payload="$1"
+    if command -v jq >/dev/null 2>&1; then
+        run_with_input "$payload" jq -se 'length == 1 and (.[0] | type == "object")' >/dev/null
+    elif command -v python3 >/dev/null 2>&1; then
+        run_with_input "$payload" python3 -c 'import json,sys; sys.exit(0 if isinstance(json.load(sys.stdin), dict) else 1)'
+    elif command -v perl >/dev/null 2>&1; then
+        run_with_input "$payload" perl -e '
+            local $/; my $s = <STDIN>; defined $s or exit 1;
+            my $ws = qr/[ \t\r\n]*/;
+            my ($val, $obj, $arr, $str);
+            $str = sub { $s =~ /\G"(?:[^"\\\x00-\x1f]|\\(?:["\\\/bfnrt]|u[0-9a-fA-F]{4}))*"/gc };
+            $arr = sub {
+                $s =~ /\G\[$ws/gc or return 0;
+                return 1 if $s =~ /\G\]/gc;
+                while (1) {
+                    $val->() or return 0;
+                    $s =~ /\G$ws/gc;
+                    return 1 if $s =~ /\G\]/gc;
+                    $s =~ /\G,$ws/gc or return 0;
+                }
+            };
+            $obj = sub {
+                $s =~ /\G\{$ws/gc or return 0;
+                return 1 if $s =~ /\G\}/gc;
+                while (1) {
+                    $str->() or return 0;
+                    $s =~ /\G$ws:$ws/gc or return 0;
+                    $val->() or return 0;
+                    $s =~ /\G$ws/gc;
+                    return 1 if $s =~ /\G\}/gc;
+                    $s =~ /\G,$ws/gc or return 0;
+                }
+            };
+            $val = sub {
+                $s =~ /\G$ws/gc;
+                my $c = substr($s, pos($s) // 0, 1);
+                return $str->() if $c eq "\"";
+                return $obj->() if $c eq "{";
+                return $arr->() if $c eq "[";
+                return 1 if $s =~ /\G(?:true|false|null|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)/gc;
+                return 0;
+            };
+            $s =~ /\G$ws/gc;
+            exit(($obj->() && $s =~ /\G$ws\z/gc) ? 0 : 1);
+        ' >/dev/null 2>&1
+    else
+        log_error "Structured workflow output requires jq, python3, or perl"
+        return 1
+    fi
 }
 
 # Output JSON to stdout (only in --json mode)
@@ -5474,8 +8629,7 @@ show_version() {
 }
 
 show_help() {
-    cat >&2 << 'EOF'
-ru - Repo Updater
+    printf '%s\n' 'ru - Repo Updater
 
 A beautiful, automation-friendly CLI for synchronizing GitHub repositories.
 
@@ -5493,8 +8647,11 @@ COMMANDS:
     self-update     Update ru to the latest version
     config          Show or set configuration values
     prune           Find and manage orphan repositories
-    import <file>   Import repos from file with auto visibility detection
+    import          Import repos from files or GitHub (stars, org, user)
     review          Review GitHub issues and PRs using Claude Code
+    agent-sweep     Orchestrate AI agents across dirty repositories
+    ai-sync         Auto-commit dirty repos using AI agents (via ntm)
+    dep-update      Update dependencies across repos using AI agents
     fork-status     Show fork sync status against upstream
     fork-sync       Sync fork with upstream remote
     fork-clean      Clean main branch pollution (creates rescue branch)
@@ -5513,8 +8670,8 @@ GLOBAL OPTIONS:
     --schema             Output JSON schemas for command outputs (shortcut for robot-docs schemas)
 
 SYNC OPTIONS:
-    --clone-only         Only clone missing repos, don't pull
-    --pull-only          Only pull existing repos, don't clone
+    --clone-only         Only clone missing repos, don'\''t pull
+    --pull-only          Only pull existing repos, don'\''t clone
     --autostash          Stash changes before pull, pop after
     --rebase             Use git pull --rebase
     --dry-run            Show what would happen without making changes
@@ -5532,10 +8689,15 @@ INIT OPTIONS:
     --example            Include example repositories in initial config
 
 ADD OPTIONS:
+    --public             Add to public.txt (default)
     --private            Add to private.txt instead of public.txt
     --from-cwd           Detect repo from current working directory
     --group NAME         Clone into a NAME/ subfolder of the layout path
-                         (writes 'owner/repo in NAME'; NAME may be nested: a/b)
+                         (writes '\''owner/repo in NAME'\''; NAME may be nested: a/b)
+
+REMOVE OPTIONS:
+    --public             Remove from public.txt only
+    --private            Remove from private.txt only
 
 LIST OPTIONS:
     --paths              Show local paths instead of URLs
@@ -5544,6 +8706,13 @@ LIST OPTIONS:
 
 DOCTOR OPTIONS:
     --review             Include review command prerequisites
+
+SELF-UPDATE OPTIONS:
+    --check              Check for updates without installing
+
+CONFIG OPTIONS:
+    --print              Print current config file contents
+    --set KEY=VALUE      Set a configuration value (also --set=KEY=VALUE)
 
 PRUNE OPTIONS:
     (no options)         List orphan repositories (dry run)
@@ -5574,6 +8743,10 @@ COMMIT-SWEEP OPTIONS:
     --dry-run            Explicit dry-run (default behavior)
 
 IMPORT OPTIONS:
+    --stars              Import the repos you starred on GitHub
+    --org=NAME           Import an organization'\''s repos (repeatable)
+    --user=NAME          Import a user'\''s repos (repeatable)
+    --limit=N            Read at most N repos from each GitHub source
     --public             Force all repos to be added as public
     --private            Force all repos to be added as private
     --dry-run            Preview import without modifying config
@@ -5581,6 +8754,7 @@ IMPORT OPTIONS:
 REVIEW OPTIONS:
     --plan               Generate review plans only, no mutations (default)
     --apply              Execute approved plans from previous --plan run
+    --dashboard          Launch interactive review dashboard TUI
     --analytics          Show review metrics dashboard and exit
     --basic              Use basic question TUI (gum/ANSI) and exit
     --mode=MODE          Driver: auto, ntm, or local (default: auto)
@@ -5588,7 +8762,7 @@ REVIEW OPTIONS:
     --repos=PATTERN      Filter repos by pattern
     --priority=LEVEL     Min priority: all, critical, high, normal, low
     --skip-days=N        Skip repos reviewed within N days (default: 7)
-    --dry-run            Discovery only, don't start sessions
+    --dry-run            Discovery only, don'\''t start sessions
     --status             Show review lock/checkpoint status and exit
     --resume             Resume interrupted review from checkpoint
     --push               Allow pushing changes (with --apply)
@@ -5597,6 +8771,48 @@ REVIEW OPTIONS:
     --max-repos=N        Limit number of repos to review
     --max-runtime=MIN    Time budget in minutes
     --max-questions=N    Question budget before pausing
+
+AGENT-SWEEP OPTIONS:
+    --dry-run            Preview which repos would be processed
+    --parallel N, -jN    Process N repos concurrently (default: 1)
+    --repos=PATTERN      Filter repos by glob (or plain-text substring)
+    --show-denylist      List active denylist patterns and exit
+    --with-release       Include release step after commit
+    --resume             Resume an interrupted sweep
+    --restart            Clear previous state and start fresh
+    --keep-sessions      Keep tmux sessions after completion
+    --keep-sessions-on-fail Keep sessions only on failure
+    --attach-on-fail     Attach to session on failure
+    --execution-mode=M   Mode: plan, apply, or agent (default: agent)
+    --secret-scan=MODE   Secret scanning: none, warn, or block (default: warn)
+    --max-file-mb=N      Max staged file size in MB
+    --phase1-timeout=N   Phase 1 timeout in seconds (default: 300)
+    --phase2-timeout=N   Phase 2 timeout in seconds (default: 600)
+    --phase3-timeout=N   Phase 3 timeout in seconds (default: 300)
+    --verbose, -v        Verbose output
+    --debug, -d          Debug output (implies verbose)
+
+AI-SYNC OPTIONS (see `ru ai-sync --help`):
+    --dry-run            Show dirty repos without starting AI sessions
+    --include=PATTERN    Only process matching repos (glob or substring)
+    --exclude=PATTERN    Skip matching repos (glob or substring)
+    --timeout=SEC        Per-repo timeout in seconds (default: 600)
+    --no-push            Commit changes without pushing
+    --agent=TYPE         Agent type: claude (default), codex, gemini, antigravity
+    --no-untracked       Ignore untracked files when scanning dirty repos
+
+DEP-UPDATE OPTIONS (see `ru dep-update --help`):
+    --dry-run            Show outdated dependencies without updating
+    --manager=NAME       Filter by package manager (npm, cargo, go, composer, ...)
+    --include=PATTERN    Only update deps matching regex pattern
+    --exclude=PATTERN    Skip deps matching regex pattern
+    --major              Include major version updates (default: skip)
+    --test-cmd=CMD       Custom test command (overrides auto-detection)
+    --max-fix-attempts=N Max fix iterations per dependency (default: 5)
+    --no-push            Commit verified updates without pushing
+    --repo=PATH          Process a single repository path
+    --agent=TYPE         Agent type: claude (default), codex, gemini, antigravity
+    --timeout=SEC        Per-repo timeout in seconds (default: 900)
 
 ROBOT-DOCS OPTIONS:
     <topic>              Topic: quickstart, commands, examples, exit-codes, formats, schemas, all
@@ -5641,8 +8857,7 @@ EXIT CODES:
     4  Invalid arguments
     5  Interrupted sync detected (use --resume or --restart)
 
-More info: https://github.com/Dicklesworthstone/repo_updater
-EOF
+More info: https://github.com/Dicklesworthstone/repo_updater' >&2
 }
 
 # Show stylish quick menu when ru is run with no arguments
@@ -5754,7 +8969,7 @@ show_quick_menu() {
         printf '%b\n' "    ${GREEN}add${RESET} <repo>      Add a repository to your list" >&2
         printf '%b\n' "    ${GREEN}remove${RESET} <repo>   Remove a repository from your list" >&2
         printf '%b\n' "    ${GREEN}list${RESET}           Show configured repositories" >&2
-        printf '%b\n' "    ${BOLD}${MAGENTA}import${RESET} <file>   ${MAGENTA}Import repos from file (auto-detects visibility)${RESET}" >&2
+        printf '%b\n' "    ${BOLD}${MAGENTA}import${RESET}          ${MAGENTA}Import repos from files or GitHub (auto-detects visibility)${RESET}" >&2
         printf '\n' >&2
 
         # Fork management
@@ -5859,6 +9074,13 @@ resolve_config() {
     UPDATE_STRATEGY=$(get_config_value "UPDATE_STRATEGY" "$DEFAULT_UPDATE_STRATEGY" "$UPDATE_STRATEGY")
     AUTOSTASH=$(get_config_value "AUTOSTASH" "$DEFAULT_AUTOSTASH" "$AUTOSTASH")
     PARALLEL=$(get_config_value "PARALLEL" "$DEFAULT_PARALLEL" "$PARALLEL")
+    # Both documented environment settings outrank the file. Prefer RU_TIMEOUT
+    # when both are set; an explicit CLI value outranks either environment value.
+    local timeout_override="${GIT_TIMEOUT_CLI:-}"
+    if [[ -z "$timeout_override" && -z "${RU_TIMEOUT:-}" && -n "${GIT_TIMEOUT_ENV:-}" ]]; then
+        timeout_override="$GIT_TIMEOUT_ENV"
+    fi
+    GIT_TIMEOUT=$(get_config_value "TIMEOUT" 30 "$timeout_override")
 }
 
 # Set a configuration value in the config file
@@ -5871,12 +9093,10 @@ set_config_value() {
 
     # If config file doesn't exist, create it with header
     if [[ ! -f "$config_file" ]]; then
-        cat > "$config_file" << 'EOF'
-# ru configuration file
+        printf '%s\n' '# ru configuration file
 # See: https://github.com/Dicklesworthstone/repo_updater
 #
-# Configuration priority: CLI args > environment variables > this file > defaults
-EOF
+# Configuration priority: CLI args > environment variables > this file > defaults' > "$config_file"
     fi
 
     # Check if key already exists
@@ -5890,12 +9110,17 @@ EOF
         escaped_value="${escaped_value//&/\\&}"    # Escape ampersands
         escaped_value="${escaped_value//|/\\|}"    # Escape our delimiter
 
-        # Update existing key (use sed with different delimiter for paths with /)
-        # macOS sed requires -i '' while GNU sed uses -i
-        if [[ "$OSTYPE" == "darwin"* ]]; then
-            sed -i '' "s|^${key}=.*|${key}=${escaped_value}|" "$config_file"
-        else
-            sed -i "s|^${key}=.*|${key}=${escaped_value}|" "$config_file"
+        # Update existing key (use sed with different delimiter for paths with /).
+        # No `sed -i`: BSD and GNU sed take its argument differently, and the
+        # sed first on PATH need not match the OS (GNU sed from Homebrew on
+        # macOS). Write the edited copy beside the file, then rename it over
+        # the file; cp -p first so the copy keeps the file's mode.
+        local tmp_file="${config_file}.tmp.$$"
+        if ! cp -p "$config_file" "$tmp_file" 2>/dev/null ||
+           ! sed "s|^${key}=.*|${key}=${escaped_value}|" "$config_file" > "$tmp_file" ||
+           ! mv "$tmp_file" "$config_file"; then
+            rm -f "$tmp_file" 2>/dev/null || true
+            return 1
         fi
     else
         # Append new key
@@ -5923,30 +9148,29 @@ ensure_config_exists() {
     # Create default config file
     local config_file="$RU_CONFIG_DIR/config"
     if [[ ! -f "$config_file" ]]; then
-        cat > "$config_file" << EOF
-# ru configuration file
+        printf '# ru configuration file
 # See: https://github.com/Dicklesworthstone/repo_updater
 #
 # Configuration priority: CLI args > environment variables > this file > defaults
 
 # Base directory for repositories
-PROJECTS_DIR=$DEFAULT_PROJECTS_DIR
+PROJECTS_DIR=%s
 
 # Directory layout: flat | owner-repo | full
-#   flat:       \$PROJECTS_DIR/repo
-#   owner-repo: \$PROJECTS_DIR/owner/repo
-#   full:       \$PROJECTS_DIR/github.com/owner/repo
-LAYOUT=$DEFAULT_LAYOUT
+#   flat:       $PROJECTS_DIR/repo
+#   owner-repo: $PROJECTS_DIR/owner/repo
+#   full:       $PROJECTS_DIR/github.com/owner/repo
+LAYOUT=%s
 
 # Update strategy: ff-only | rebase | merge
-UPDATE_STRATEGY=$DEFAULT_UPDATE_STRATEGY
+UPDATE_STRATEGY=%s
 
 # Auto-stash local changes before pull
-AUTOSTASH=$DEFAULT_AUTOSTASH
+AUTOSTASH=%s
 
 # Parallel operations (1 = serial)
-PARALLEL=$DEFAULT_PARALLEL
-EOF
+PARALLEL=%s
+' "$DEFAULT_PROJECTS_DIR" "$DEFAULT_LAYOUT" "$DEFAULT_UPDATE_STRATEGY" "$DEFAULT_AUTOSTASH" "$DEFAULT_PARALLEL" > "$config_file"
         created_any="true"
         log_verbose "Created config file: $config_file"
     fi
@@ -5954,8 +9178,7 @@ EOF
     # Create public.txt for public repositories
     local public_file="$repos_dir/public.txt"
     if [[ ! -f "$public_file" ]]; then
-        cat > "$public_file" << 'EOF'
-# Public repositories
+        printf '%s\n' '# Public repositories
 # Add one repository per line
 #
 # Supported formats:
@@ -5967,8 +9190,7 @@ EOF
 # Examples:
 #   charmbracelet/gum
 #   cli/cli@main
-#   koalaman/shellcheck
-EOF
+#   koalaman/shellcheck' > "$public_file"
         created_any="true"
         log_verbose "Created repos file: $public_file"
     fi
@@ -6001,7 +9223,7 @@ gum_confirm() {
     local default="${2:-false}"
 
     if [[ "$GUM_AVAILABLE" == "true" ]]; then
-        if gum confirm "$prompt"; then
+        if gum confirm --default="$default" "$prompt" >&2; then
             return 0
         else
             return 1
@@ -6368,6 +9590,10 @@ load_repo_list() {
     local file="$1"
 
     if [[ ! -f "$file" ]]; then
+        if [[ -e "$file" || -L "$file" ]]; then
+            log_error "Repository list is not an accessible regular file: $file"
+            return 1
+        fi
         return 0  # Empty list, not an error
     fi
 
@@ -6462,7 +9688,7 @@ _is_safe_group_path() {
     [[ "$group" == /* || "$group" == */ || "$group" == *//* ]] && return 1
     local _gseg
     local -a _gsegs
-    IFS='/' read -r -a _gsegs <<< "$group"
+    IFS='/' run_with_input "$group" read -r -a _gsegs
     [[ ${#_gsegs[@]} -gt 0 ]] || return 1
     for _gseg in "${_gsegs[@]}"; do
         _is_safe_path_segment "$_gseg" || return 1
@@ -6630,18 +9856,37 @@ detect_collisions() {
 get_all_repos() {
     local repos_dir="${RU_CONFIG_DIR}/repos.d"
     local all_repos=""
+    local list_file list_repos
 
     if [[ ! -d "$repos_dir" ]]; then
+        if [[ -e "$repos_dir" || -L "$repos_dir" ]]; then
+            log_error "Repository list path is not an accessible directory: $repos_dir"
+            return 1
+        fi
         return 0
+    fi
+    if [[ ! -r "$repos_dir" || ! -x "$repos_dir" ]]; then
+        log_error "Could not read repository list directory: $repos_dir"
+        return 1
     fi
 
     # Process all .txt files in repos.d/
     for list_file in "$repos_dir"/*.txt; do
-        [[ -f "$list_file" ]] || continue
+        if [[ ! -f "$list_file" ]]; then
+            if [[ -e "$list_file" || -L "$list_file" ]]; then
+                log_error "Repository list is not an accessible regular file: $list_file"
+                return 1
+            fi
+            continue
+        fi
 
-        while IFS= read -r spec; do
-            all_repos+="${spec}"$'\n'
-        done < <(load_repo_list "$list_file")
+        # Capture the producer's status before exposing any repositories. Process
+        # substitution hides read failures and can turn a partial list into success.
+        if ! list_repos=$(load_repo_list "$list_file"); then
+            log_error "Could not read repository list: $list_file"
+            return 1
+        fi
+        [[ -z "$list_repos" ]] || all_repos+="${list_repos}"$'\n'
     done
 
     # Deduplicate and output
@@ -6657,6 +9902,11 @@ find_repo_spec_for_repo_id() {
     local target_repo_id="$1"
     [[ -z "$target_repo_id" ]] && return 1
 
+    local configured_repos
+    if ! configured_repos=$(get_all_repos); then
+        log_error "Could not find a repository specification in incomplete configuration"
+        return 3
+    fi
     local spec url branch custom_name path repo_id
     while IFS= read -r spec; do
         [[ -z "$spec" ]] && continue
@@ -6666,7 +9916,7 @@ find_repo_spec_for_repo_id() {
                 return 0
             fi
         fi
-    done < <(get_all_repos)
+    done < <(printf '%s\n' "$configured_repos")
 
     return 1
 }
@@ -6795,9 +10045,14 @@ get_repo_status() {
         return 1
     fi
 
-    # Fetch if requested
+    local freshness=cached
+    # A failed requested fetch cannot certify cached refs as current.
     if [[ "$do_fetch" == "true" ]]; then
-        git -C "$repo_path" fetch --quiet 2>/dev/null || true
+        if run_network_command git -C "$repo_path" fetch --quiet; then
+            freshness=fetched
+        else
+            freshness=failed
+        fi
     fi
 
     # Check dirty status using plumbing (no status parsing)
@@ -6810,9 +10065,14 @@ get_repo_status() {
     local branch
     branch=$(git -C "$repo_path" symbolic-ref --short HEAD 2>/dev/null || echo "")
 
+    if [[ "$freshness" == failed ]]; then
+        echo "STATUS=fetch_failed AHEAD=-1 BEHIND=-1 DIRTY=$dirty FRESHNESS=failed BRANCH=$branch"
+        return 1
+    fi
+
     # Check for upstream tracking branch
     if ! git -C "$repo_path" rev-parse --verify '@{u}' &>/dev/null; then
-        echo "STATUS=no_upstream AHEAD=0 BEHIND=0 DIRTY=$dirty BRANCH=$branch"
+        echo "STATUS=no_upstream AHEAD=0 BEHIND=0 DIRTY=$dirty FRESHNESS=$freshness BRANCH=$branch"
         return 0
     fi
 
@@ -6822,10 +10082,10 @@ get_repo_status() {
     if ! output=$(git -C "$repo_path" rev-list --left-right --count HEAD...@{u} 2>/dev/null); then
         # If rev-list fails (e.g. unrelated histories), use -1 to indicate unknown
         # (must be numeric for JSON output compatibility, ? would break printf %d)
-        echo "STATUS=diverged AHEAD=-1 BEHIND=-1 DIRTY=$dirty BRANCH=$branch"
+        echo "STATUS=diverged AHEAD=-1 BEHIND=-1 DIRTY=$dirty FRESHNESS=$freshness BRANCH=$branch"
         return 0
     fi
-    read -r ahead behind <<< "$output"
+    run_with_input "$output" read -r ahead behind
 
     # Determine status based on ahead/behind
     local status
@@ -6839,14 +10099,15 @@ get_repo_status() {
         status="diverged"
     fi
 
-    echo "STATUS=$status AHEAD=$ahead BEHIND=$behind DIRTY=$dirty BRANCH=$branch"
+    echo "STATUS=$status AHEAD=$ahead BEHIND=$behind DIRTY=$dirty FRESHNESS=$freshness BRANCH=$branch"
 }
 
 # Get the remote URL for a repository
 get_remote_url() {
     local repo_path="$1"
     local remote="${2:-origin}"
-    git -C "$repo_path" remote get-url "$remote" 2>/dev/null
+    # Compare configured identity, before url.*.insteadOf transport rewriting.
+    git -C "$repo_path" config --get "remote.$remote.url" 2>/dev/null
 }
 
 # Check if local repo's remote matches expected URL
@@ -6881,6 +10142,84 @@ check_remote_mismatch() {
 setup_git_timeout() {
     export GIT_HTTP_LOW_SPEED_LIMIT="$GIT_LOW_SPEED_LIMIT"
     export GIT_HTTP_LOW_SPEED_TIME="$GIT_TIMEOUT"
+}
+
+# Bound the entire network command, including SSH and stalled subprocesses.
+# The Bash fallback gives this invocation its own process group; it never
+# signals the caller or an unrelated agent's process group.
+run_network_command() {
+    # The AI operation's outer process group already owns this command's deadline.
+    # A nested timeout process would detach publication from that owned group.
+    if [[ "${ai_session_worker_active:-false}" == true ]]; then
+        "$@"
+        return $?
+    fi
+    local seconds="${GIT_TIMEOUT:-30}"
+    if [[ ! "$seconds" =~ ^[1-9][0-9]*$ ]]; then
+        log_error "GIT_TIMEOUT must be a positive integer"
+        return 4
+    fi
+    if command -v timeout >/dev/null 2>&1; then
+        timeout --kill-after=2 "$seconds" "$@"
+        return $?
+    elif command -v gtimeout >/dev/null 2>&1; then
+        gtimeout --kill-after=2 "$seconds" "$@"
+        return $?
+    fi
+    (
+        set -m
+        "$@" &
+        local command_pid="${!:-}" deadline=$((SECONDS + seconds)) rc=0
+        [[ "$command_pid" =~ ^[1-9][0-9]*$ ]] || return 3
+        while kill -0 "$command_pid" 2>/dev/null; do
+            if (( SECONDS >= deadline )); then
+                log_error "Network command exceeded ${seconds}s"
+                kill -TERM -- "-$command_pid" 2>/dev/null || true
+                sleep 1
+                kill -KILL -- "-$command_pid" 2>/dev/null || true
+                wait "$command_pid" 2>/dev/null || true
+                return 124
+            fi
+            sleep 0.1
+        done
+        wait "$command_pid" || rc=$?
+        return "$rc"
+    )
+}
+
+# Check the configured pin without changing the working tree.
+repo_matches_requested_ref() {
+    local repo_path="$1" requested="${2:-}"
+    [[ -z "$requested" ]] && return 0
+    if git -C "$repo_path" show-ref --verify --quiet "refs/heads/$requested" ||
+       git -C "$repo_path" show-ref --verify --quiet "refs/remotes/origin/$requested"; then
+        [[ "$(git -C "$repo_path" symbolic-ref --quiet HEAD 2>/dev/null)" == "refs/heads/$requested" ]]
+        return $?
+    fi
+    local tag_sha head_sha
+    tag_sha=$(git -C "$repo_path" rev-parse --verify "refs/tags/$requested^{commit}" 2>/dev/null) || return 1
+    head_sha=$(git -C "$repo_path" rev-parse HEAD) || return 1
+    [[ "$head_sha" == "$tag_sha" ]]
+}
+
+# Select only named refs. Bare `git checkout "$requested"` also accepts a
+# tracked path, so a missing pin could restore a file and report success.
+checkout_requested_ref() {
+    local repo_path="$1" requested="$2"
+    if git -C "$repo_path" show-ref --verify --quiet "refs/heads/$requested"; then
+        git -C "$repo_path" checkout "$requested" -- || return $?
+    elif git -C "$repo_path" show-ref --verify --quiet "refs/remotes/origin/$requested"; then
+        git -C "$repo_path" checkout -b "$requested" --track "refs/remotes/origin/$requested" -- || return $?
+    elif git -C "$repo_path" show-ref --verify --quiet "refs/tags/$requested"; then
+        git -C "$repo_path" checkout --detach "refs/tags/$requested" -- || return $?
+    else
+        printf 'Requested branch/tag not found: %s\n' "$requested" >&2
+        return 1
+    fi
+    if ! repo_matches_requested_ref "$repo_path" "$requested"; then
+        printf 'Checkout did not select the requested branch/tag: %s\n' "$requested" >&2
+        return 1
+    fi
 }
 
 # Check if a git error indicates a timeout
@@ -6943,6 +10282,11 @@ do_clone() {
     local target_dir="$2"
     local repo_name="$3"
     local branch="${4:-}"
+    if [[ -n "$branch" ]] && { [[ "$branch" == -* ]] || ! git check-ref-format "refs/heads/$branch"; }; then
+        log_error "Invalid requested branch/tag: $branch"
+        write_result "$repo_name" "clone" "failed" "0" "invalid requested ref" "$target_dir"
+        return 1
+    fi
 
     # Never clone into another repository's working tree (e.g. a group folder
     # that is also the path of a configured repo).
@@ -6982,20 +10326,17 @@ do_clone() {
     setup_git_timeout
 
     local output
-    if output=$(gh repo clone "$clone_target" "$target_dir" -- --quiet 2>&1); then
+    if output=$(run_network_command gh repo clone "$clone_target" "$target_dir" -- --quiet 2>&1); then
         local duration=$(($(date +%s) - start_time))
 
         # If a specific branch was requested, check it out
         if [[ -n "$branch" ]]; then
             local checkout_output
-            if ! checkout_output=$(git -C "$target_dir" checkout "$branch" 2>&1); then
-                # Branch might be a remote branch, try fetching and checking out
-                if ! checkout_output=$(git -C "$target_dir" checkout -b "$branch" "origin/$branch" 2>&1); then
-                    log_warn "Cloned $repo_name but could not checkout branch '$branch'"
-                    log_verbose "  $checkout_output"
-                    write_result "$repo_name" "clone" "ok" "$duration" "branch checkout failed: $checkout_output" "$target_dir"
-                    return 0
-                fi
+            if ! checkout_output=$(checkout_requested_ref "$target_dir" "$branch" 2>&1); then
+                log_error "Cloned $repo_name but could not checkout requested ref '$branch'; clone preserved at $target_dir"
+                log_verbose "  $checkout_output"
+                write_result "$repo_name" "clone" "failed" "$duration" "requested ref checkout failed: $checkout_output" "$target_dir"
+                return 1
             fi
             log_success "Cloned: $repo_name@$branch (${duration}s)"
         else
@@ -7005,7 +10346,7 @@ do_clone() {
         return 0
     else
         local exit_code=$?
-        if is_timeout_error "$output"; then
+        if [[ "$exit_code" -eq 124 || "$exit_code" -eq 137 ]] || is_timeout_error "$output"; then
             log_error "Timeout: $repo_name (network too slow)"
             write_result "$repo_name" "clone" "timeout" "0" "$output" "$target_dir"
         else
@@ -7026,6 +10367,11 @@ do_pull() {
     local strategy="${3:-ff-only}"
     local autostash="${4:-false}"
     local branch="${5:-}"
+    if [[ -n "$branch" ]] && { [[ "$branch" == -* ]] || ! git check-ref-format "refs/heads/$branch"; }; then
+        log_error "Invalid requested branch/tag: $branch"
+        write_result "$repo_name" "pull" "failed" "0" "invalid requested ref" "$repo_path"
+        return 1
+    fi
 
     if [[ "$DRY_RUN" == "true" ]]; then
         local branch_info=""
@@ -7039,19 +10385,18 @@ do_pull() {
     start_time=$(date +%s)
 
     # If a specific branch was requested, ensure we're on it
+    local requested_was_current=true
     if [[ -n "$branch" ]]; then
+        repo_matches_requested_ref "$repo_path" "$branch" || requested_was_current=false
         local current_branch
-        current_branch=$(git -C "$repo_path" symbolic-ref --short HEAD 2>/dev/null || echo "")
-        if [[ "$current_branch" != "$branch" ]]; then
+        current_branch=$(git -C "$repo_path" symbolic-ref --quiet HEAD 2>/dev/null || echo "")
+        if [[ "$current_branch" != "refs/heads/$branch" ]]; then
             local checkout_output
-            if ! checkout_output=$(git -C "$repo_path" checkout "$branch" 2>&1); then
-                # Try to checkout as tracking branch
-                if ! checkout_output=$(git -C "$repo_path" checkout -b "$branch" "origin/$branch" 2>&1); then
-                    log_warn "Could not switch to branch '$branch' for $repo_name"
-                    log_verbose "  $checkout_output"
-                    write_result "$repo_name" "pull" "branch_error" "0" "branch checkout failed: $checkout_output" "$repo_path"
-                    return 1
-                fi
+            if ! checkout_output=$(checkout_requested_ref "$repo_path" "$branch" 2>&1); then
+                log_warn "Could not switch to branch '$branch' for $repo_name"
+                log_verbose "  $checkout_output"
+                write_result "$repo_name" "pull" "branch_error" "0" "branch checkout failed: $checkout_output" "$repo_path"
+                return 1
             fi
             log_verbose "Switched to branch: $branch"
         fi
@@ -7059,6 +10404,20 @@ do_pull() {
 
     # Set up timeout environment
     setup_git_timeout
+
+    # A pinned tag is a fixed commit, so pulling on its detached HEAD is wrong.
+    if [[ -n "$branch" ]] &&
+       ! git -C "$repo_path" symbolic-ref --quiet HEAD >/dev/null 2>&1 &&
+       repo_matches_requested_ref "$repo_path" "$branch"; then
+        if [[ "$requested_was_current" == true ]]; then
+            write_result "$repo_name" "pull" "current" "0" "pinned tag $branch" "$repo_path"
+            log_info "Current: $repo_name@$branch (pinned tag)"
+        else
+            write_result "$repo_name" "pull" "updated" "0" "pinned tag $branch" "$repo_path"
+            log_success "Updated: $repo_name@$branch (pinned tag)"
+        fi
+        return 0
+    fi
 
     # Build pull arguments based on strategy
     local pull_args=()
@@ -7075,7 +10434,7 @@ do_pull() {
     old_head=$(git -C "$repo_path" rev-parse HEAD 2>/dev/null || echo "")
 
     local output
-    if output=$(git -C "$repo_path" pull "${pull_args[@]}" 2>&1); then
+    if output=$(run_network_command git -C "$repo_path" pull "${pull_args[@]}" 2>&1); then
         local duration=$(($(date +%s) - start_time))
         local new_head
         new_head=$(git -C "$repo_path" rev-parse HEAD 2>/dev/null || echo "")
@@ -7094,7 +10453,7 @@ do_pull() {
         local reason="failed"
 
         # Categorize the failure
-        if is_timeout_error "$output"; then
+        if [[ "$exit_code" -eq 124 || "$exit_code" -eq 137 ]] || is_timeout_error "$output"; then
             reason="timeout"
             log_error "Timeout: $repo_name (network too slow)"
         elif [[ "$output" =~ (divergent|cannot\ be\ fast-forwarded) ]]; then
@@ -7116,7 +10475,7 @@ do_pull() {
 # Fetch remote without merging (for status checks)
 do_fetch() {
     local repo_path="$1"
-    git -C "$repo_path" fetch --quiet 2>/dev/null
+    run_network_command git -C "$repo_path" fetch --quiet
 }
 
 #==============================================================================
@@ -7131,7 +10490,11 @@ get_sync_state_file() {
 # Generate a hash of the current repo configuration (for detecting changes)
 get_config_hash() {
     local input
-    input=$(get_all_repos 2>/dev/null | sort)
+    if ! input=$(get_all_repos); then
+        log_error "Could not hash incomplete repository configuration"
+        return 3
+    fi
+    input=$(printf '%s\n' "$input" | sort) || return 3
     if command -v md5sum &>/dev/null; then
         printf '%s\n' "$input" | md5sum | cut -d' ' -f1
     elif command -v md5 &>/dev/null; then
@@ -7196,17 +10559,13 @@ save_sync_state() {
     _is_valid_var_name "$pending_name" || return 1
 
     # Use _arr_ prefix to avoid shadowing caller's variable names.
-    # If caller passes "completed" as completed_name, `local completed=()` would
-    # shadow it and eval would expand the empty local instead of caller's array.
-    # Note: We check array length first because "${arr[@]}" creates one empty
-    # element when arr is empty (the quotes preserve an empty expansion).
+    # Indirection reads the caller's indexed array without executing code.
+    # Check presence before expanding unset/empty arrays under nounset.
     local -a _arr_completed=()
     local -a _arr_pending=()
-    local _len
-    eval "_len=\${#${completed_name}[@]}"
-    [[ $_len -gt 0 ]] && eval "_arr_completed=(\"\${${completed_name}[@]}\")"
-    eval "_len=\${#${pending_name}[@]}"
-    [[ $_len -gt 0 ]] && eval "_arr_pending=(\"\${${pending_name}[@]}\")"
+    local _completed_ref="${completed_name}[@]" _pending_ref="${pending_name}[@]"
+    [[ -z "${!_completed_ref+x}" ]] || _arr_completed=("${!_completed_ref}")
+    [[ -z "${!_pending_ref+x}" ]] || _arr_pending=("${!_pending_ref}")
 
     local state_file
     state_file=$(get_sync_state_file)
@@ -7218,7 +10577,10 @@ save_sync_state() {
     local run_id
     run_id="${SYNC_RUN_ID:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
     local config_hash
-    config_hash=$(get_config_hash)
+    if ! config_hash=$(get_config_hash); then
+        log_error "Sync checkpoint was not replaced because configuration could not be read"
+        return 3
+    fi
 
     # Build completed array JSON (handle empty array with set -u)
     local completed_json=""
@@ -7342,13 +10704,19 @@ process_single_repo_worker() {
         status=$(echo "$status_info" | sed 's/.*STATUS=\([^ ]*\).*/\1/')
         dirty=$(echo "$status_info" | sed 's/.*DIRTY=\([^ ]*\).*/\1/')
 
+        if [[ "$status" == fetch_failed ]]; then
+            write_result "$repo_label" "pull" "failed" "0" "requested fetch failed" "$local_path"
+            echo "FAIL:failed:$repo_label"
+            return 0
+        fi
+
         if [[ "$dirty" == "true" && "$autostash" != "true" ]]; then
             write_result "$repo_label" "pull" "dirty" "0" "" "$local_path"
             echo "CONFLICT:dirty:$repo_label"
             return 0
         fi
 
-        if [[ "$status" == "current" ]]; then
+        if [[ "$status" == "current" ]] && repo_matches_requested_ref "$local_path" "$branch"; then
             write_result "$repo_label" "pull" "current" "0" "" "$local_path"
             echo "OK:current:$repo_label"
             return 0
@@ -7357,6 +10725,21 @@ process_single_repo_worker() {
         if [[ "$status" == "diverged" ]]; then
             write_result "$repo_label" "pull" "diverged" "0" "" "$local_path"
             echo "CONFLICT:diverged:$repo_label"
+            return 0
+        fi
+        if [[ "$status" == no_upstream && -n "$branch" ]] &&
+           ! git -C "$local_path" symbolic-ref --quiet HEAD >/dev/null 2>&1; then
+            local pin_was_current=false
+            repo_matches_requested_ref "$local_path" "$branch" && pin_was_current=true
+            if do_pull "$local_path" "$repo_label" "$update_strategy" "$autostash" "$branch" >/dev/null 2>&1; then
+                if [[ "$pin_was_current" == true ]]; then
+                    echo "OK:current:$repo_label"
+                else
+                    echo "OK:updated:$repo_label"
+                fi
+            else
+                echo "FAIL:failed:$repo_label"
+            fi
             return 0
         fi
         if [[ "$status" == "no_upstream" ]]; then
@@ -7381,7 +10764,8 @@ run_parallel_sync() {
 
     _is_valid_var_name "$repos_name" || return 1
     local -a repos=()
-    eval "repos=(\"\${${repos_name}[@]-}\")"
+    local _parallel_array_reference="${repos_name}[@]"
+    [[ -z "${!_parallel_array_reference+x}" ]] || repos=("${!_parallel_array_reference}")
 
     # Validate parallel count
     if [[ ! "$parallel_count" =~ ^[0-9]+$ ]] || [[ "$parallel_count" -lt 1 ]]; then
@@ -7465,7 +10849,7 @@ run_parallel_sync() {
                 fi
             done
         ) &
-        worker_pids+=($!)
+        worker_pids+=("${!:-}")
     done
 
     # Wait for all workers
@@ -7511,6 +10895,20 @@ run_parallel_sync() {
 #==============================================================================
 
 cleanup() {
+    local process_code=$?
+    local initialization_format="${CLI_REQUESTED_FORMAT:-${OUTPUT_FORMAT:-${RU_OUTPUT_FORMAT:-${TOON_DEFAULT_FORMAT:-}}}}"
+    initialization_format="${initialization_format,,}"
+    if [[ "${COMMAND:-}" == robot-docs && ( -z "$initialization_format" || "$initialization_format" == text ) ]]; then
+        initialization_format=json
+    fi
+    if [[ "${CLI_INITIALIZING:-false}" == true && -n "$initialization_format" && "$initialization_format" != text ]]; then
+        case "$initialization_format" in toon) OUTPUT_FORMAT=toon ;; *) OUTPUT_FORMAT=json ;; esac
+        if [[ "$process_code" -eq 0 ]]; then
+            emit_structured "$(build_json_envelope "${COMMAND:-help}" '{"status":"help"}' '{"exit_code":0}')"
+        else
+            emit_structured "$(build_json_envelope "${COMMAND:-unknown}" "{\"error\":{\"reason\":\"initialization_failed\",\"code\":$process_code}}" "{\"exit_code\":$process_code}")"
+        fi
+    fi
     # If sync was interrupted, preserve state file
     if [[ "$SYNC_INTERRUPTED" == "true" ]]; then
         log_warn "Sync interrupted. Resume with: ru sync --resume"
@@ -7537,6 +10935,24 @@ parse_args() {
     local -a pending_review_args=()
     local -a pending_global_args=()
 
+    # Find the command first, so each option is routed for the command it
+    # belongs to wherever it appears: `ru --dry-run ai-sync` must reach
+    # ai-sync's own --dry-run exactly as `ru ai-sync --dry-run` does. Options
+    # that take a separate value skip it, so a value is never the command.
+    local -a scan_args=("$@")
+    local scan_i command_seen=false
+    for ((scan_i = 0; scan_i < ${#scan_args[@]}; scan_i++)); do
+        case "${scan_args[scan_i]}" in
+            --format|--dir|--timeout|--parallel|-j|--group|--set|--mode|--repos|--skip-days|--priority|--max-repos|--max-runtime|--max-questions|--invalidate-cache|--auto-answer|--org|--user|--limit)
+                ((scan_i++))
+                ;;
+            sync|status|init|add|remove|list|doctor|self-update|config|prune|import|review|agent-sweep|ai-sync|dep-update|robot-docs|fork-status|fork-sync|fork-clean|commit-sweep)
+                COMMAND="${scan_args[scan_i]}"
+                break
+                ;;
+        esac
+    done
+
     while [[ $# -gt 0 ]]; do
         case "$1" in
             -h|--help)
@@ -7550,6 +10966,12 @@ parse_args() {
                 exit 0
                 ;;
             -v|--version)
+                # agent-sweep documents -v as its verbose flag
+                if [[ "$1" == "-v" && "$COMMAND" == "agent-sweep" ]]; then
+                    ARGS+=("$1")
+                    shift
+                    continue
+                fi
                 show_version
                 exit 0
                 ;;
@@ -7593,6 +11015,8 @@ parse_args() {
                 ;;
             --non-interactive)
                 NON_INTERACTIVE="true"
+                CLI_NON_INTERACTIVE_EXPLICIT="true"
+                export GIT_TERMINAL_PROMPT=0
                 shift
                 ;;
             --dry-run)
@@ -7672,6 +11096,7 @@ parse_args() {
                     pending_global_args+=("--timeout=$2")
                 else
                     GIT_TIMEOUT="$2"
+                    GIT_TIMEOUT_CLI="$2"
                 fi
                 shift 2
                 ;;
@@ -7682,6 +11107,7 @@ parse_args() {
                     pending_global_args+=("$1")
                 else
                     GIT_TIMEOUT="${1#--timeout=}"
+                    GIT_TIMEOUT_CLI="$GIT_TIMEOUT"
                 fi
                 shift
                 ;;
@@ -7697,6 +11123,16 @@ parse_args() {
                 ;;
             --major|--no-push|--no-untracked)
                 if [[ "$COMMAND" == "ai-sync" || "$COMMAND" == "dep-update" ]]; then
+                    ARGS+=("$1")
+                else
+                    log_error "Unknown option: $1"
+                    show_help
+                    exit 4
+                fi
+                shift
+                ;;
+            --sequential)
+                if [[ "$COMMAND" == "ai-sync" ]]; then
                     ARGS+=("$1")
                 else
                     log_error "Unknown option: $1"
@@ -7740,7 +11176,7 @@ parse_args() {
                 shift
                 ;;
             -j)
-                if [[ "$COMMAND" == "review" ]]; then
+                if [[ "$COMMAND" == "review" || "$COMMAND" == "agent-sweep" ]]; then
                     if [[ $# -lt 2 ]]; then
                         log_error "-j requires a number"
                         exit 4
@@ -7764,7 +11200,7 @@ parse_args() {
                 fi
                 ;;
             -j[0-9]*)
-                if [[ "$COMMAND" == "review" ]]; then
+                if [[ "$COMMAND" == "review" || "$COMMAND" == "agent-sweep" ]]; then
                     ARGS+=("$1")
                 elif [[ -z "$COMMAND" ]]; then
                     pending_global_args+=("$1")
@@ -7778,8 +11214,60 @@ parse_args() {
                 shift
                 ;;
             sync|status|init|add|remove|list|doctor|self-update|config|prune|import|review|agent-sweep|ai-sync|dep-update|robot-docs|fork-status|fork-sync|fork-clean|commit-sweep)
-                COMMAND="$1"
+                # The first command word is the command (found above); a
+                # later one is an argument, e.g. a repository named "status".
+                if [[ "$command_seen" == false ]]; then
+                    command_seen=true
+                    COMMAND="$1"
+                else
+                    ARGS+=("$1")
+                fi
                 shift
+                ;;
+            --set)
+                # Documented form: ru config --set KEY=VALUE
+                if [[ "$COMMAND" != "config" ]]; then
+                    log_error "Unknown option: $1"
+                    show_help
+                    exit 4
+                fi
+                if [[ $# -lt 2 || "$2" != *=* ]]; then
+                    log_error "--set requires KEY=VALUE"
+                    exit 4
+                fi
+                ARGS+=("--set=$2")
+                shift 2
+                ;;
+            --debug|-d|--show-denylist)
+                if [[ "$COMMAND" != "agent-sweep" ]]; then
+                    log_error "Unknown option: $1"
+                    show_help
+                    exit 4
+                fi
+                ARGS+=("$1")
+                shift
+                ;;
+            --stars|--org=*|--user=*|--limit=*)
+                if [[ "$COMMAND" != "import" ]]; then
+                    log_error "Unknown option: $1"
+                    show_help
+                    exit 4
+                fi
+                ARGS+=("$1")
+                shift
+                ;;
+            --org|--user|--limit)
+                if [[ "$COMMAND" != "import" ]]; then
+                    log_error "Unknown option: $1"
+                    show_help
+                    exit 4
+                fi
+                if [[ $# -lt 2 || -z "$2" ]]; then
+                    log_error "$1 requires a value"
+                    exit 4
+                fi
+                ARGS+=("$1=$2")
+                shift 2
                 ;;
             --group|--group=*)
                 if [[ "$COMMAND" != "add" ]]; then
@@ -7814,7 +11302,7 @@ parse_args() {
                     exit 4
                 fi
                 ;;
-            --plan|--apply|--push|--analytics|--basic|--status|--mode=*|--repos=*|--skip-days=*|--priority=*|--max-repos=*|--max-runtime=*|--max-questions=*|--invalidate-cache=*|--auto-answer=*)
+            --plan|--apply|--push|--dashboard|--analytics|--basic|--status|--mode=*|--repos=*|--skip-days=*|--priority=*|--max-repos=*|--max-runtime=*|--max-questions=*|--invalidate-cache=*|--auto-answer=*)
                 if [[ "$COMMAND" == "review" || "$COMMAND" == "agent-sweep" ]]; then
                     ARGS+=("$1")
                     shift
@@ -7876,7 +11364,7 @@ parse_args() {
                 fi
                 ;;
             --mode|--repos|--skip-days|--priority|--max-repos|--max-runtime|--max-questions|--invalidate-cache|--auto-answer)
-                if [[ "$COMMAND" == "review" ]]; then
+                if [[ "$COMMAND" == "review" ]] || { [[ "$1" == "--repos" ]] && [[ "$COMMAND" == "agent-sweep" || "$COMMAND" == "fork-status" || "$COMMAND" == "fork-sync" || "$COMMAND" == "fork-clean" || "$COMMAND" == "commit-sweep" ]]; }; then
                     if [[ $# -lt 2 ]]; then
                         log_error "$1 requires a value"
                         exit 4
@@ -7932,7 +11420,7 @@ parse_args() {
                     --resume)  RESUME="true" ;;
                     --restart) RESTART="true" ;;
                     --json)    ;; # Already set JSON_OUTPUT at first pass
-                    --timeout=*) GIT_TIMEOUT="${opt#--timeout=}" ;;
+                    --timeout=*) GIT_TIMEOUT="${opt#--timeout=}"; GIT_TIMEOUT_CLI="$GIT_TIMEOUT" ;;
                     --parallel=*) PARALLEL="${opt#--parallel=}" ;;
                     -j*) PARALLEL="${opt#-j}" ;;
                 esac
@@ -8220,35 +11708,23 @@ generate_json_report() {
         while IFS= read -r line; do
             [[ "$first" == "true" ]] || repos_json+=","
             first="false"
-            # Parse each field and rebuild with proper structure
-            local repo action status repo_duration path
-            [[ "$line" =~ \"repo\":\"([^\"]+)\" ]] && repo="${BASH_REMATCH[1]}"
-            [[ "$line" =~ \"action\":\"([^\"]+)\" ]] && action="${BASH_REMATCH[1]}"
-            [[ "$line" =~ \"status\":\"([^\"]+)\" ]] && status="${BASH_REMATCH[1]}"
-            [[ "$line" =~ \"duration\":([0-9]+) ]] && repo_duration="${BASH_REMATCH[1]}"
-            # Extract path from NDJSON (falls back to computed path for backwards compat)
-            local safe_path
-            if [[ "$line" =~ \"path\":\"([^\"]+)\" ]]; then
-                # Path from NDJSON is already JSON-escaped, use directly
-                safe_path="${BASH_REMATCH[1]}"
-            else
-                # Fallback path needs escaping
-                safe_path=$(json_escape "$PROJECTS_DIR/$repo")
-            fi
-
-            repos_json+="{\"name\":\"$repo\",\"path\":\"$safe_path\",\"action\":\"$action\",\"status\":\"$status\",\"duration\":${repo_duration:-0}}"
+            # write_result already encoded every field. Keep those exact bytes;
+            # regex reconstruction truncates escaped quotes and backslashes.
+            line="${line/#\{\"repo\":/\{\"name\":}"
+            repos_json+="$line"
         done < "$RESULTS_FILE"
         repos_json+="]"
     fi
 
     # Escape paths for JSON
-    local safe_projects_dir
+    local safe_projects_dir safe_layout safe_strategy
     safe_projects_dir=$(json_escape "$PROJECTS_DIR")
+    safe_layout=$(json_escape "$LAYOUT")
+    safe_strategy=$(json_escape "$UPDATE_STRATEGY")
 
     # Output data payload (envelope added by caller)
-    cat << EOF
-{"config":{"projects_dir":"$safe_projects_dir","layout":"$LAYOUT","update_strategy":"$UPDATE_STRATEGY"},"summary":{"total":$total,"cloned":$cloned,"updated":$updated,"current":$current,"skipped":$skipped,"conflicts":$conflicts,"failed":$failed},"repos":$repos_json}
-EOF
+    printf '{"config":{"projects_dir":"%s","layout":"%s","update_strategy":"%s"},"summary":{"total":%s,"cloned":%s,"updated":%s,"current":%s,"skipped":%s,"conflicts":%s,"failed":%s},"repos":%s}
+' "$safe_projects_dir" "$safe_layout" "$safe_strategy" "$total" "$cloned" "$updated" "$current" "$skipped" "$conflicts" "$failed" "$repos_json"
 }
 
 # Compute appropriate exit code based on results
@@ -8328,14 +11804,26 @@ cmd_sync() {
         # Aggregate results and compute proper exit code
         load_aggregate_results_globals
         compute_exit_code "$FAILED" "$CONFLICTS" "$SYSTEM_ERRORS"
-        exit $?
+        local adhoc_code=$?
+        if [[ "$JSON_OUTPUT" == true ]]; then
+            local adhoc_data
+            adhoc_data=$(generate_json_report "$CLONED" "$UPDATED" "$CURRENT" "$SKIPPED" "$CONFLICTS" "$FAILED")
+            emit_structured "$(build_json_envelope sync "$adhoc_data" "{\"exit_code\":$adhoc_code}")"
+        fi
+        return "$adhoc_code"
     fi
 
     # Load all repos from config (checks all .txt files in repos.d/)
+    local configured_repos
+    if ! configured_repos=$(get_all_repos); then
+        log_error "Could not read configured repositories; sync was not started"
+        [[ "$JSON_OUTPUT" != true ]] || emit_structured "$(build_json_envelope sync '{"error":{"reason":"config_read_failed"}}' '{"exit_code":3}')"
+        return 3
+    fi
     local repos=()
     while IFS= read -r line; do
         [[ -n "$line" ]] && repos+=("$line")
-    done < <(get_all_repos)
+    done < <(printf '%s\n' "$configured_repos")
 
     # No arguments - check for configured repos
     if [[ ${#repos[@]} -eq 0 ]]; then
@@ -8345,7 +11833,10 @@ cmd_sync() {
         log_info "  ru add owner/repo              # Add to list"
         log_info "  ru sync owner/repo             # Sync directly (without adding)"
         log_info "  echo 'owner/repo' >> $RU_CONFIG_DIR/repos.d/public.txt  # Edit file directly"
-        exit 0
+        if [[ "$JSON_OUTPUT" == true ]]; then
+            emit_structured "$(build_json_envelope sync "$(generate_json_report 0 0 0 0 0 0)" '{"exit_code":0}')"
+        fi
+        return 0
     fi
 
     local total=${#repos[@]}
@@ -8370,7 +11861,11 @@ cmd_sync() {
 
                 # Check if config changed
                 local current_hash
-                current_hash=$(get_config_hash)
+                if ! current_hash=$(get_config_hash); then
+                    log_error "Cannot resume sync with unreadable repository configuration"
+                    [[ "$JSON_OUTPUT" != true ]] || emit_structured "$(build_json_envelope sync '{"error":{"reason":"config_read_failed"}}' '{"exit_code":3}')"
+                    return 3
+                fi
                 if [[ "$current_hash" != "$SYNC_CONFIG_HASH" ]]; then
                     log_warn "Repository list has changed since last sync"
                 fi
@@ -8430,7 +11925,12 @@ cmd_sync() {
         done
 
         # Save initial state
-        save_sync_state "in_progress" SYNC_COMPLETED pending_names
+        if ! save_sync_state "in_progress" SYNC_COMPLETED pending_names; then
+            log_error "Sync was not started because its checkpoint could not be saved"
+            [[ "$JSON_OUTPUT" != true ]] || emit_structured "$(build_json_envelope sync '{"error":{"reason":"checkpoint_save_failed"}}' '{"exit_code":3}')"
+            trap - INT TERM
+            return 3
+        fi
     fi
 
     local pending_count=${#pending_repos[@]}
@@ -8499,6 +11999,7 @@ cmd_sync() {
                 ((cloned++))
             else
                 ((failed++))
+                continue
             fi
         else
             if [[ "$CLONE_ONLY" == "true" ]]; then
@@ -8527,6 +12028,13 @@ cmd_sync() {
             status=$(echo "$status_info" | sed 's/.*STATUS=\([^ ]*\).*/\1/')
             dirty=$(echo "$status_info" | sed 's/.*DIRTY=\([^ ]*\).*/\1/')
 
+            if [[ "$status" == fetch_failed ]]; then
+                log_error "Requested fetch failed: $repo_label"
+                ((failed++))
+                write_result "$repo_label" "pull" "failed" "0" "requested fetch failed" "$local_path"
+                continue
+            fi
+
             if [[ "$dirty" == "true" && "$AUTOSTASH" != "true" ]]; then
                 log_warn "Dirty: $repo_label (uncommitted changes)"
                 ((conflicts++))
@@ -8534,7 +12042,7 @@ cmd_sync() {
                 continue
             fi
 
-            if [[ "$status" == "current" ]]; then
+            if [[ "$status" == "current" ]] && repo_matches_requested_ref "$local_path" "$branch"; then
                 log_info "Current: $repo_label"
                 ((skipped++))
                 write_result "$repo_label" "pull" "current" "0" "" "$local_path"
@@ -8545,6 +12053,21 @@ cmd_sync() {
                 log_warn "Diverged: $repo_label"
                 ((conflicts++))
                 write_result "$repo_label" "pull" "diverged" "0" "" "$local_path"
+                continue
+            fi
+            if [[ "$status" == no_upstream && -n "$branch" ]] &&
+               ! git -C "$local_path" symbolic-ref --quiet HEAD >/dev/null 2>&1; then
+                local pin_was_current=false
+                repo_matches_requested_ref "$local_path" "$branch" && pin_was_current=true
+                if do_pull "$local_path" "$repo_label" "$UPDATE_STRATEGY" "$AUTOSTASH" "$branch"; then
+                    if [[ "$pin_was_current" == true ]]; then
+                        ((skipped++))
+                    else
+                        ((updated++))
+                    fi
+                else
+                    ((failed++))
+                fi
                 continue
             fi
             if [[ "$status" == "no_upstream" ]]; then
@@ -8558,6 +12081,7 @@ cmd_sync() {
                 ((updated++))
             else
                 ((failed++))
+                continue
             fi
         fi
 
@@ -8575,14 +12099,16 @@ cmd_sync() {
             pending_names=("${new_pending[@]}")
         fi
         # Save state after each repo (enables resume on interrupt)
-        save_sync_state "in_progress" SYNC_COMPLETED pending_names
+        if ! save_sync_state "in_progress" SYNC_COMPLETED pending_names; then
+            log_error "Sync stopped because its checkpoint could not be saved"
+            [[ "$JSON_OUTPUT" != true ]] || emit_structured "$(build_json_envelope sync '{"error":{"reason":"checkpoint_save_failed"}}' '{"exit_code":3}')"
+            trap - INT TERM
+            return 3
+        fi
     done
     fi  # End of sequential mode else block
 
     echo "" >&2
-
-    # Sync completed successfully - clean up state file
-    cleanup_sync_state
 
     # Reset trap to normal cleanup
     trap cleanup EXIT
@@ -8605,6 +12131,19 @@ cmd_sync() {
     compute_exit_code "$FAILED" "$CONFLICTS" "$SYSTEM_ERRORS"
     local rc=$?
 
+    if [[ "$rc" -eq 0 ]]; then
+        cleanup_sync_state
+    else
+        # The original pending set is retained in parallel mode. Sequential
+        # failures never enter SYNC_COMPLETED and remain in pending_names.
+        if ! save_sync_state "failed" SYNC_COMPLETED pending_names; then
+            log_error "The incomplete sync checkpoint could not be saved"
+            rc=3
+        else
+            log_warn "Incomplete sync retained; use ru sync --resume after resolving failures"
+        fi
+    fi
+
     # Output JSON report if --json flag is set
     if [[ "$JSON_OUTPUT" == "true" ]]; then
         local data_json meta_json
@@ -8617,17 +12156,25 @@ cmd_sync() {
 }
 
 cmd_status() {
+    local status_exit=0
     # Ensure config exists
     if [[ ! -d "$RU_CONFIG_DIR" ]]; then
         log_info "No configuration found. Run: ru init"
-        exit 0
+        [[ "$JSON_OUTPUT" != true ]] || emit_structured "$(build_json_envelope status '{"total":0,"repos":[]}' '{"exit_code":0}')"
+        return 0
     fi
 
     # Load all repos from config (reads from all *.txt files in repos.d/)
+    local configured_repos
+    if ! configured_repos=$(get_all_repos); then
+        log_error "Could not read configured repositories; status is incomplete"
+        [[ "$JSON_OUTPUT" != true ]] || emit_structured "$(build_json_envelope status '{"error":{"reason":"config_read_failed"}}' '{"exit_code":3}')"
+        return 3
+    fi
     local repos=()
     while IFS= read -r line; do
         [[ -n "$line" ]] && repos+=("$line")
-    done < <(get_all_repos)
+    done < <(printf '%s\n' "$configured_repos")
 
     local total=${#repos[@]}
 
@@ -8635,7 +12182,8 @@ cmd_status() {
     if [[ "$total" -eq 0 ]]; then
         log_info "No repositories configured."
         log_info "Add repos with: ru add owner/repo"
-        exit 0
+        [[ "$JSON_OUTPUT" != true ]] || emit_structured "$(build_json_envelope status '{"total":0,"repos":[]}' '{"exit_code":0}')"
+        return 0
     fi
 
     if [[ "$JSON_OUTPUT" == "true" ]]; then
@@ -8648,7 +12196,7 @@ cmd_status() {
                 if ! resolve_repo_spec "$repo_spec" "$PROJECTS_DIR" "$LAYOUT" url branch custom_name local_path repo_id; then
                     continue
                 fi
-                local status="missing" ahead=0 behind=0 dirty="false" mismatch="false" branch_name=""
+                local status="missing" ahead=0 behind=0 dirty="false" mismatch="false" branch_name="" freshness="unavailable"
                 if [[ -d "$local_path" ]] && is_git_repo "$local_path"; then
                     local status_info
                     status_info=$(get_repo_status "$local_path" "$FETCH_REMOTES")
@@ -8657,6 +12205,7 @@ cmd_status() {
                     behind=$(echo "$status_info" | sed 's/.*BEHIND=\([^ ]*\).*/\1/')
                     dirty=$(echo "$status_info" | sed 's/.*DIRTY=\([^ ]*\).*/\1/')
                     branch_name=$(echo "$status_info" | sed 's/.*BRANCH=\([^ ]*\).*/\1/')
+                    freshness=$(echo "$status_info" | sed 's/.*FRESHNESS=\([^ ]*\).*/\1/')
                     # Check for remote URL mismatch
                     if check_remote_mismatch "$local_path" "$url"; then
                         mismatch="true"
@@ -8672,15 +12221,20 @@ cmd_status() {
                 safe_branch=$(json_escape "$branch_name")
                 safe_repo_id=$(json_escape "$repo_id")
                 safe_status=$(json_escape "$status")
-                printf '{"repo":"%s","path":"%s","status":"%s","branch":"%s","ahead":%d,"behind":%d,"dirty":%s,"mismatch":%s}' \
-                    "$safe_repo_id" "$safe_path" "$safe_status" "$safe_branch" "$ahead" "$behind" "$dirty" "$mismatch"
+                printf '{"repo":"%s","path":"%s","status":"%s","branch":"%s","ahead":%d,"behind":%d,"dirty":%s,"mismatch":%s,"freshness":"%s"}' \
+                    "$safe_repo_id" "$safe_path" "$safe_status" "$safe_branch" "$ahead" "$behind" "$dirty" "$mismatch" "$freshness"
             done
             echo "]"
         )"
 
         local data_json
         data_json="$(printf '{"total":%d,"repos":%s}' "$total" "$repos_array")"
-        emit_structured "$(build_json_envelope "status" "$data_json")"
+        # ru wrote every row above with escaped strings, so this exact field
+        # text marks a failed fetch; jq is optional and must not decide it.
+        if [[ "$data_json" == *'"status":"fetch_failed"'* ]]; then
+            status_exit=1
+        fi
+        emit_structured "$(build_json_envelope "status" "$data_json" "{\"exit_code\":$status_exit}")"
     else
         # Human-readable output
         log_info "Repository Status ($total repos)"
@@ -8708,7 +12262,7 @@ cmd_status() {
             local status="missing" ahead=0 behind=0 dirty="false" mismatch="false" branch_name="" status_display
             if [[ -d "$local_path" ]] && is_git_repo "$local_path"; then
                 local status_info
-                status_info=$(get_repo_status "$local_path" "$FETCH_REMOTES")
+                status_info=$(get_repo_status "$local_path" "$FETCH_REMOTES") || status_exit=1
                 status=$(echo "$status_info" | sed 's/.*STATUS=\([^ ]*\).*/\1/')
                 ahead=$(echo "$status_info" | sed 's/.*AHEAD=\([^ ]*\).*/\1/')
                 behind=$(echo "$status_info" | sed 's/.*BEHIND=\([^ ]*\).*/\1/')
@@ -8742,12 +12296,13 @@ cmd_status() {
         echo "" >&2
         log_info "Legend: * = uncommitted changes, mismatch = remote URL differs from config"
     fi
+    return "$status_exit"
 }
 
 cmd_init() {
     log_step "Initializing ru configuration..."
 
-    local created
+    local created example_added=false
     created=$(ensure_config_exists)
 
     if [[ "$created" == "true" ]]; then
@@ -8763,6 +12318,7 @@ cmd_init() {
                 # Overwrite the template public.txt with example content
                 cp "$example_file" "$public_file"
                 log_success "Added example repos from $example_file"
+                example_added=true
             else
                 log_warn "Example file not found: $example_file"
             fi
@@ -8778,38 +12334,63 @@ cmd_init() {
         log_info "  Config:  $RU_CONFIG_DIR/config"
         log_info "  Repos:   $RU_CONFIG_DIR/repos.d/public.txt"
     fi
+    if [[ "$JSON_OUTPUT" == true ]]; then
+        emit_structured "$(build_json_envelope init "$(printf '{"config_dir":"%s","created":%s,"example_added":%s}' \
+            "$(json_escape "$RU_CONFIG_DIR")" "$([[ "$created" == true ]] && echo true || echo false)" "$example_added")" '{"exit_code":0}')"
+    fi
 }
 
 cmd_add() {
     # Parse command-specific options
+    local use_public="false"
     local use_private="false"
     local from_cwd="false"
     local add_group=""
     local expect_group="false"
     local repo_args=()
+    local -a added_json=() existing_json=() invalid_json=()
 
     for arg in "${ARGS[@]}"; do
         if [[ "$expect_group" == "true" ]]; then
+            if [[ -z "$arg" ]]; then
+                log_error "--group requires a value"
+                emit_command_refusal add missing_group_value 4
+                exit 4
+            fi
             add_group="$arg"
             expect_group="false"
             continue
         fi
         case "$arg" in
+            --public) use_public="true" ;;
             --private) use_private="true" ;;
             --from-cwd) from_cwd="true" ;;
             --group) expect_group="true" ;;
             --group=*) add_group="${arg#--group=}"
-                [[ -n "$add_group" ]] || { log_error "--group requires a value"; exit 4; } ;;
+                [[ -n "$add_group" ]] || { log_error "--group requires a value"; emit_command_refusal add missing_group_value 4; exit 4; } ;;
+            -*)
+                log_error "add: Unknown option: $arg"
+                emit_command_refusal add unknown_option 4
+                exit 4
+                ;;
             *) repo_args+=("$arg") ;;
         esac
     done
 
+    if [[ "$use_public" == "true" && "$use_private" == "true" ]]; then
+        log_error "--public and --private are mutually exclusive"
+        emit_command_refusal add conflicting_visibility_flags 4
+        exit 4
+    fi
+
     if [[ "$expect_group" == "true" ]]; then
         log_error "--group requires a value"
+        emit_command_refusal add missing_group_value 4
         exit 4
     fi
     if [[ -n "$add_group" ]] && ! _is_safe_group_path "$add_group"; then
         log_error "Invalid group: $add_group (use folder names separated by '/', e.g. illo or clients/acme)"
+        emit_command_refusal add invalid_group 4
         exit 4
     fi
 
@@ -8817,12 +12398,14 @@ cmd_add() {
     if [[ "$from_cwd" == "true" ]]; then
         if ! is_git_repo "."; then
             log_error "Current directory is not a git repository"
+            emit_command_refusal add not_a_git_repository 4
             exit 4
         fi
         local remote_url
         remote_url=$(git remote get-url origin 2>/dev/null)
         if [[ -z "$remote_url" ]]; then
             log_error "No 'origin' remote found in current directory"
+            emit_command_refusal add no_origin_remote 4
             exit 4
         fi
         repo_args+=("$remote_url")
@@ -8836,6 +12419,7 @@ cmd_add() {
         log_info "  ru add --from-cwd          # Add current directory's repo"
         log_info "  ru add --private owner/repo  # Add to private list"
         log_info "  ru add --group illo owner/repo  # Clone into a shared subfolder"
+        emit_command_refusal add missing_repository 4
         exit 4
     fi
 
@@ -8864,6 +12448,7 @@ cmd_add() {
         if [[ -n "$add_group" ]]; then
             if [[ -n "$spec_group" && "$spec_group" != "$add_group" ]]; then
                 log_error "Conflicting groups for $repo: spec says '$spec_group', --group says '$add_group'"
+                invalid_json+=("$(printf '{"repo":"%s","reason":"conflicting_group"}' "$(json_escape "$repo")")")
                 continue
             fi
             if [[ -z "$spec_group" ]]; then
@@ -8876,6 +12461,7 @@ cmd_add() {
         fi
         if [[ -n "$spec_group" ]] && ! _is_safe_group_path "$spec_group"; then
             log_error "Invalid group in spec: $repo"
+            invalid_json+=("$(printf '{"repo":"%s","reason":"invalid_group"}' "$(json_escape "$repo")")")
             continue
         fi
 
@@ -8883,6 +12469,7 @@ cmd_add() {
         local host owner repo_name
         if ! parse_repo_url "$spec_url" host owner repo_name; then
             log_error "Invalid repo format: $repo"
+            invalid_json+=("$(printf '{"repo":"%s","reason":"invalid_format"}' "$(json_escape "$repo")")")
             continue
         fi
 
@@ -8921,6 +12508,8 @@ cmd_add() {
             else
                 log_warn "Already configured: $repo (matches: $matching_line)"
             fi
+            existing_json+=("$(printf '{"repo":"%s","matches":"%s","list":"%s"}' "$(json_escape "$repo")" \
+                "$(json_escape "$matching_line")" "$([[ "$use_private" == true ]] && echo private || echo public)")")
             continue
         fi
 
@@ -8945,6 +12534,8 @@ cmd_add() {
                     local existing_canonical="${existing_host}/${existing_owner}/${existing_repo}"
                     if [[ "$canonical" == "$existing_canonical" ]]; then
                         log_warn "Already configured in $other_label list: $line"
+                        existing_json+=("$(printf '{"repo":"%s","matches":"%s","list":"%s"}' "$(json_escape "$repo")" \
+                            "$(json_escape "$line")" "$other_label")")
                         already_exists="true"
                         break
                     fi
@@ -8961,7 +12552,31 @@ cmd_add() {
         local file_label=""
         [[ "$use_private" == "true" ]] && file_label=" (private)"
         log_success "Added: $repo$file_label"
+        added_json+=("$(printf '{"repo":"%s","list":"%s"}' "$(json_escape "$repo")" \
+            "$([[ "$use_private" == true ]] && echo private || echo public)")")
     done
+
+    # An invalid spec is a bad argument; when other repos were added it is a
+    # partial failure. Already-configured repos are not failures.
+    local exit_code=0
+    if [[ ${#invalid_json[@]} -gt 0 ]]; then
+        exit_code=4
+        [[ ${#added_json[@]} -eq 0 ]] || exit_code=1
+    fi
+    if [[ "$JSON_OUTPUT" == true ]]; then
+        local IFS=,
+        emit_structured "$(build_json_envelope add "$(printf '{"list":"%s","added":[%s],"already_configured":[%s],"invalid":[%s]}' \
+            "$([[ "$use_private" == true ]] && echo private || echo public)" \
+            "${added_json[*]-}" "${existing_json[*]-}" "${invalid_json[*]-}")" "{\"exit_code\":$exit_code}")"
+    fi
+    return "$exit_code"
+}
+
+# Print a refusal of add, remove or import as the command's one JSON result.
+# Args: command reason exit_code
+emit_command_refusal() {
+    [[ "$JSON_OUTPUT" == true ]] || return 0
+    emit_structured "$(build_json_envelope "$1" "{\"error\":{\"reason\":\"$2\"}}" "{\"exit_code\":$3}")"
 }
 
 # Import repos from files with auto public/private detection
@@ -8969,38 +12584,133 @@ cmd_import() {
     local force_public="false"
     local force_private="false"
     local file_args=()
+    local import_stars="false" import_limit=""
+    local -a import_orgs=() import_users=()
 
     # Parse import-specific options from ARGS
     for arg in "${ARGS[@]}"; do
         case "$arg" in
             --public)  force_public="true" ;;
             --private) force_private="true" ;;
+            --stars)   import_stars="true" ;;
+            --org=*)   import_orgs+=("${arg#--org=}") ;;
+            --user=*)  import_users+=("${arg#--user=}") ;;
+            --limit=*) import_limit="${arg#--limit=}" ;;
             *)         file_args+=("$arg") ;;
         esac
     done
 
     if [[ "$force_public" == "true" && "$force_private" == "true" ]]; then
         log_error "--public and --private are mutually exclusive"
+        emit_command_refusal import conflicting_visibility_flags 4
+        exit 4
+    fi
+    if [[ -n "$import_limit" && ! "$import_limit" =~ ^[1-9][0-9]*$ ]]; then
+        log_error "--limit must be a positive integer: $import_limit"
+        emit_command_refusal import invalid_limit 4
+        exit 4
+    fi
+    local source_name
+    for source_name in "${import_orgs[@]}" "${import_users[@]}"; do
+        if [[ ! "$source_name" =~ ^[A-Za-z0-9][A-Za-z0-9-]*$ ]]; then
+            log_error "Invalid GitHub account name: '$source_name'"
+            emit_command_refusal import invalid_account_name 4
+            exit 4
+        fi
+    done
+    local github_sources=$(( ${#import_orgs[@]} + ${#import_users[@]} ))
+    [[ "$import_stars" == "true" ]] && ((github_sources++))
+    if [[ -n "$import_limit" && $github_sources -eq 0 ]]; then
+        log_error "--limit applies to --stars, --org or --user"
+        emit_command_refusal import limit_without_github_source 4
         exit 4
     fi
 
-    if [[ ${#file_args[@]} -eq 0 ]]; then
-        log_error "Usage: ru import [--dry-run] [--public|--private] <file> [file2] ..."
+    if [[ ${#file_args[@]} -eq 0 && $github_sources -eq 0 ]]; then
+        log_error "Usage: ru import [--dry-run] [--public|--private] [--stars] [--org=NAME] [--user=NAME] [--limit=N] [file ...]"
         log_info ""
-        log_info "Import repositories from files into your ru configuration."
+        log_info "Import repositories from files or from GitHub into your ru configuration."
         log_info "By default, uses GitHub API to auto-detect public/private status."
         log_info ""
         log_info "Options:"
-        log_info "  --dry-run   Preview changes without modifying config files"
-        log_info "  --public    Force all repos to be added as public"
-        log_info "  --private   Force all repos to be added as private"
+        log_info "  --dry-run     Preview changes without modifying config files"
+        log_info "  --public      Force all repos to be added as public"
+        log_info "  --private     Force all repos to be added as private"
+        log_info "  --stars       Import the repos you starred on GitHub"
+        log_info "  --org=NAME    Import an organization's repos (repeatable)"
+        log_info "  --user=NAME   Import a user's repos (repeatable)"
+        log_info "  --limit=N     Read at most N repos from each GitHub source"
         log_info ""
         log_info "Supported formats in files:"
         log_info "  owner/repo"
         log_info "  https://github.com/owner/repo"
         log_info "  git@github.com:owner/repo.git"
+        emit_command_refusal import missing_source 4
         exit 4
     fi
+
+    # List each GitHub source before changing anything, so a failed listing
+    # never leaves a partial import. Each listing becomes an input file of
+    # owner/repo lines, and the visibility GitHub reports for each repo is
+    # kept so it needs no lookup of its own.
+    local -a inputs=() input_labels=()
+    local -A listed_private=()
+    local import_tmp_dir=""
+    if [[ $github_sources -gt 0 ]]; then
+        if ! command -v gh &>/dev/null || ! gh auth status &>/dev/null; then
+            log_error "--stars, --org and --user need the GitHub CLI (gh), installed and authenticated"
+            emit_command_refusal import github_cli_unavailable 3
+            exit 3
+        fi
+        import_tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/ru-import.XXXXXX") ||
+            { emit_command_refusal import temporary_directory_failed 3; exit 3; }
+        local -a source_kinds=() source_values=()
+        [[ "$import_stars" == "true" ]] && { source_kinds+=(stars); source_values+=(""); }
+        for source_name in "${import_orgs[@]}"; do source_kinds+=(org); source_values+=("$source_name"); done
+        for source_name in "${import_users[@]}"; do source_kinds+=(user); source_values+=("$source_name"); done
+        local idx listing listed_file listed_label listed_repo listed_flag list_rc list_err
+        local gh_limit="${import_limit:-100000}"
+        for idx in "${!source_kinds[@]}"; do
+            listed_file="$import_tmp_dir/source-$idx.txt"
+            list_err="$import_tmp_dir/source-$idx.err"
+            list_rc=0
+            case "${source_kinds[idx]}" in
+                stars)
+                    listed_label="GitHub stars"
+                    listing=$(gh api --paginate 'user/starred?per_page=100' \
+                        --jq '.[] | [.full_name, (.private | tostring)] | @tsv' 2> "$list_err") || list_rc=$?
+                    ;;
+                *)
+                    listed_label="GitHub ${source_kinds[idx]} ${source_values[idx]}"
+                    listing=$(gh repo list "${source_values[idx]}" --limit "$gh_limit" \
+                        --json nameWithOwner,isPrivate \
+                        --jq '.[] | [.nameWithOwner, (.isPrivate | tostring)] | @tsv' 2> "$list_err") || list_rc=$?
+                    ;;
+            esac
+            if [[ $list_rc -ne 0 ]]; then
+                log_error "Could not list $listed_label (gh exit $list_rc); nothing was imported"
+                [[ -s "$list_err" ]] && log_error "  $(head -n 1 "$list_err")"
+                rm -rf "$import_tmp_dir"
+                emit_command_refusal import github_listing_failed 3
+                exit 3
+            fi
+            : > "$listed_file"
+            local listed_count=0
+            while IFS=$'\t' read -r listed_repo listed_flag; do
+                [[ -z "$listed_repo" ]] && continue
+                [[ -n "$import_limit" && $listed_count -ge $import_limit ]] && break
+                printf '%s\n' "$listed_repo" >> "$listed_file"
+                listed_private["github.com/$listed_repo"]="$listed_flag"
+                ((listed_count++))
+            done < <(printf '%s\n' "$listing")
+            inputs+=("$listed_file")
+            input_labels+=("$listed_label")
+        done
+    fi
+    for source_name in "${file_args[@]}"; do
+        inputs+=("$source_name")
+        input_labels+=("$source_name")
+    done
 
     # Check if we can auto-detect visibility (only works for github.com repos)
     local can_detect_visibility="false"
@@ -9012,12 +12722,15 @@ cmd_import() {
         log_warn "GitHub CLI (gh) not available or not authenticated"
         log_warn "Cannot auto-detect public/private status"
         log_info "Use --public or --private to specify, or authenticate gh"
+        emit_command_refusal import visibility_unknown 3
         exit 3
     fi
 
     # Ensure config exists
     if [[ ! -d "$RU_CONFIG_DIR" ]]; then
         log_error "No configuration found. Run: ru init"
+        [[ -n "$import_tmp_dir" ]] && rm -rf "$import_tmp_dir"
+        emit_command_refusal import no_configuration 3
         exit 3
     fi
 
@@ -9065,8 +12778,11 @@ cmd_import() {
     local invalid_repos=()
     local error_repos=()
 
-    # Process each file
-    for input_file in "${file_args[@]}"; do
+    # Process each input: GitHub listings first, then files
+    local input_idx input_file input_label
+    for input_idx in "${!inputs[@]}"; do
+        input_file="${inputs[input_idx]}"
+        input_label="${input_labels[input_idx]}"
         if [[ ! -f "$input_file" ]]; then
             log_error "File not found: $input_file"
             ((skipped_error++))
@@ -9074,7 +12790,7 @@ cmd_import() {
             continue
         fi
 
-        log_info "Processing: $input_file"
+        log_info "Processing: $input_label"
         local file_line_count=0
 
         while IFS= read -r line || [[ -n "$line" ]]; do
@@ -9123,6 +12839,9 @@ cmd_import() {
                 is_private="true"
             elif [[ "$force_public" == "true" ]]; then
                 is_private="false"
+            elif [[ -n "${listed_private[$canonical_id]:-}" ]]; then
+                # Reported by the GitHub listing this repo came from
+                is_private="${listed_private[$canonical_id]}"
             elif [[ "$can_detect_visibility" == "true" && "$host" == "github.com" ]]; then
                 # Use GitHub API to detect visibility (only works for github.com)
                 local api_response
@@ -9160,8 +12879,9 @@ cmd_import() {
 
         done < "$input_file"
 
-        log_info "  Processed $file_line_count entries from $(basename "$input_file")"
+        log_info "  Processed $file_line_count entries from ${input_label##*/}"
     done
+    [[ -n "$import_tmp_dir" ]] && rm -rf "$import_tmp_dir"
 
     # Print summary
     echo "" >&2
@@ -9221,36 +12941,87 @@ cmd_import() {
     fi
 
     # Exit with appropriate code
-    if [[ $skipped_invalid -gt 0 || $skipped_error -gt 0 ]]; then
-        exit 1  # Partial failure
+    local exit_code=0
+    [[ $skipped_invalid -eq 0 && $skipped_error -eq 0 ]] || exit_code=1  # Partial failure
+    if [[ "$JSON_OUTPUT" == true ]]; then
+        local item invalid_list="" error_list=""
+        for item in ${invalid_repos[@]+"${invalid_repos[@]}"}; do
+            invalid_list+="${invalid_list:+,}\"$(json_escape "$item")\""
+        done
+        for item in ${error_repos[@]+"${error_repos[@]}"}; do
+            error_list+="${error_list:+,}$(printf '{"repo":"%s","error":"%s"}' "$(json_escape "${item%%|*}")" "$(json_escape "${item#*|}")")"
+        done
+        emit_structured "$(build_json_envelope import "$(printf '{"dry_run":%s,"imported":{"public":%d,"private":%d},"duplicates":%d,"invalid":[%s],"errors":[%s],"total_lines":%d}' \
+            "$([[ "$DRY_RUN" == true ]] && echo true || echo false)" "$imported_public" "$imported_private" \
+            "$skipped_duplicate" "$invalid_list" "$error_list" "$total_lines")" "{\"exit_code\":$exit_code}")"
     fi
-    exit 0
+    exit "$exit_code"
 }
 
 cmd_remove() {
-    if [[ ${#ARGS[@]} -eq 0 ]]; then
-        log_error "Usage: ru remove <repo> [repo2] ..."
+    local filter_public="false"
+    local filter_private="false"
+    local -a repo_args=()
+    local arg
+    for arg in "${ARGS[@]}"; do
+        case "$arg" in
+            --public)  filter_public="true" ;;
+            --private) filter_private="true" ;;
+            -*)
+                log_error "remove: Unknown option: $arg"
+                emit_command_refusal remove unknown_option 4
+                exit 4
+                ;;
+            *)         repo_args+=("$arg") ;;
+        esac
+    done
+
+    if [[ "$filter_public" == "true" && "$filter_private" == "true" ]]; then
+        log_error "--public and --private are mutually exclusive"
+        emit_command_refusal remove conflicting_visibility_flags 4
+        exit 4
+    fi
+
+    if [[ ${#repo_args[@]} -eq 0 ]]; then
+        log_error "Usage: ru remove [--public|--private] <repo> [repo2] ..."
         log_info "Examples:"
         log_info "  ru remove owner/repo"
+        log_info "  ru remove --private owner/repo"
         log_info "  ru remove https://github.com/owner/repo"
+        emit_command_refusal remove missing_repository 4
         exit 4
     fi
 
     # Ensure config exists
     if [[ ! -d "$RU_CONFIG_DIR" ]]; then
         log_error "No configuration found. Run: ru init"
+        emit_command_refusal remove no_configuration 3
         exit 3
     fi
 
     local repos_dir="$RU_CONFIG_DIR/repos.d"
     if [[ ! -d "$repos_dir" ]]; then
         log_error "No repositories configured"
+        emit_command_refusal remove no_repositories 3
         exit 3
     fi
 
-    local removed=0 not_found=0
+    local -a target_files=()
+    if [[ "$filter_private" == "true" ]]; then
+        [[ -f "$repos_dir/private.txt" ]] && target_files+=("$repos_dir/private.txt")
+    elif [[ "$filter_public" == "true" ]]; then
+        [[ -f "$repos_dir/public.txt" ]] && target_files+=("$repos_dir/public.txt")
+    else
+        local f
+        for f in "$repos_dir"/*.txt; do
+            [[ -f "$f" ]] && target_files+=("$f")
+        done
+    fi
 
-    for repo in "${ARGS[@]}"; do
+    local removed=0 not_found=0
+    local -a removed_json=() not_found_json=() invalid_json=()
+
+    for repo in "${repo_args[@]}"; do
         # Normalize the repo URL for matching (accept @branch / "as name")
         # shellcheck disable=SC2034  # spec_branch/spec_name set by parse_repo_spec, intentionally unused
         local spec_url spec_branch spec_name
@@ -9259,17 +13030,23 @@ cmd_remove() {
         local host owner repo_name
         if ! parse_repo_url "$spec_url" host owner repo_name; then
             log_error "Invalid repo format: $repo"
+            invalid_json+=("$(printf '{"repo":"%s","reason":"invalid_format"}' "$(json_escape "$repo")")")
             continue
         fi
 
         local found_in_any="false"
 
-        # Search all .txt files in repos.d/
-        for repos_file in "$repos_dir"/*.txt; do
+        # Search selected .txt file(s) in repos.d/
+        for repos_file in ${target_files[@]+"${target_files[@]}"}; do
             [[ -f "$repos_file" ]] || continue
 
             # Parse each line and compare owner/repo to avoid substring matching issues
-            local tmp_file="${repos_file}.tmp.$$"
+            local tmp_file
+            if ! tmp_file=$(mktemp "${repos_file}.tmp.XXXXXX" 2>/dev/null); then
+                log_error "Failed to create temporary file for: $repos_file"
+                emit_command_refusal remove write_failed 3
+                exit 3
+            fi
             local found="false"
 
             while IFS= read -r line || [[ -n "$line" ]]; do
@@ -9309,6 +13086,7 @@ cmd_remove() {
                 log_success "Removed: $repo (from $file_name)"
                 found_in_any="true"
                 ((removed++))
+                removed_json+=("$(printf '{"repo":"%s","list":"%s"}' "$(json_escape "$repo")" "$(json_escape "$file_name")")")
             else
                 rm -f "$tmp_file"
             fi
@@ -9317,19 +13095,33 @@ cmd_remove() {
         if [[ "$found_in_any" != "true" ]]; then
             log_warn "Not found in any list: $repo"
             ((not_found++))
+            not_found_json+=("$(printf '"%s"' "$(json_escape "$repo")")")
         fi
     done
 
-    if [[ $removed -eq 0 && $not_found -gt 0 ]]; then
-        exit 1
+    # Removing nothing that was asked for fails (1). An invalid spec is a bad
+    # argument (4), or a partial failure (1) beside other outcomes.
+    local exit_code=0
+    if [[ ${#invalid_json[@]} -gt 0 ]]; then
+        exit_code=4
+        [[ $removed -eq 0 && $not_found -eq 0 ]] || exit_code=1
+    elif [[ $removed -eq 0 && $not_found -gt 0 ]]; then
+        exit_code=1
     fi
+    if [[ "$JSON_OUTPUT" == true ]]; then
+        local IFS=,
+        emit_structured "$(build_json_envelope remove "$(printf '{"removed":[%s],"not_found":[%s],"invalid":[%s]}' \
+            "${removed_json[*]-}" "${not_found_json[*]-}" "${invalid_json[*]-}")" "{\"exit_code\":$exit_code}")"
+    fi
+    return "$exit_code"
 }
 
 cmd_list() {
     # Ensure config exists
     if [[ ! -d "$RU_CONFIG_DIR" ]]; then
         log_info "No configuration found. Run: ru init"
-        exit 0
+        [[ "$JSON_OUTPUT" != true ]] || emit_structured "$(build_json_envelope list '{"total":0,"repos":[]}' '{"exit_code":0}')"
+        return 0
     fi
 
     local show_paths="false"
@@ -9349,34 +13141,48 @@ cmd_list() {
         exit 4
     fi
 
-    local repos=()
+    local repos=() configured_repos
+    local repos_dir="$RU_CONFIG_DIR/repos.d"
+    if [[ ( "$filter_public" == true || "$filter_private" == true ) &&
+          ( -e "$repos_dir" || -L "$repos_dir" ) &&
+          ( ! -d "$repos_dir" || ! -x "$repos_dir" ) ]]; then
+        log_error "Could not read repository list directory: $repos_dir"
+        [[ "$JSON_OUTPUT" != true ]] || emit_structured "$(build_json_envelope list '{"error":{"reason":"config_read_failed"}}' '{"exit_code":3}')"
+        return 3
+    fi
     if [[ "$filter_public" == "true" ]]; then
         # Only repos from public.txt
-        local public_file="$RU_CONFIG_DIR/repos.d/public.txt"
-        if [[ -f "$public_file" ]]; then
-            while IFS= read -r line; do
-                [[ -n "$line" ]] && repos+=("$line")
-            done < <(load_repo_list "$public_file")
+        local public_file="$repos_dir/public.txt"
+        if ! configured_repos=$(load_repo_list "$public_file"); then
+            log_error "Could not read public repositories; list is incomplete"
+            [[ "$JSON_OUTPUT" != true ]] || emit_structured "$(build_json_envelope list '{"error":{"reason":"config_read_failed"}}' '{"exit_code":3}')"
+            return 3
         fi
     elif [[ "$filter_private" == "true" ]]; then
         # Only repos from private.txt
-        local private_file="$RU_CONFIG_DIR/repos.d/private.txt"
-        if [[ -f "$private_file" ]]; then
-            while IFS= read -r line; do
-                [[ -n "$line" ]] && repos+=("$line")
-            done < <(load_repo_list "$private_file")
+        local private_file="$repos_dir/private.txt"
+        if ! configured_repos=$(load_repo_list "$private_file"); then
+            log_error "Could not read private repositories; list is incomplete"
+            [[ "$JSON_OUTPUT" != true ]] || emit_structured "$(build_json_envelope list '{"error":{"reason":"config_read_failed"}}' '{"exit_code":3}')"
+            return 3
         fi
     else
         # All repos (default behavior)
-        while IFS= read -r line; do
-            [[ -n "$line" ]] && repos+=("$line")
-        done < <(get_all_repos)
+        if ! configured_repos=$(get_all_repos); then
+            log_error "Could not read configured repositories; list is incomplete"
+            [[ "$JSON_OUTPUT" != true ]] || emit_structured "$(build_json_envelope list '{"error":{"reason":"config_read_failed"}}' '{"exit_code":3}')"
+            return 3
+        fi
     fi
+    while IFS= read -r line; do
+        [[ -n "$line" ]] && repos+=("$line")
+    done < <(printf '%s\n' "$configured_repos")
 
     if [[ ${#repos[@]} -eq 0 ]]; then
         log_info "No repositories configured."
         log_info "Add repos with: ru add owner/repo"
-        exit 0
+        [[ "$JSON_OUTPUT" != true ]] || emit_structured "$(build_json_envelope list '{"total":0,"repos":[]}' '{"exit_code":0}')"
+        return 0
     fi
 
     if [[ "$JSON_OUTPUT" == "true" ]]; then
@@ -9403,7 +13209,7 @@ cmd_list() {
 
         local data_json
         data_json="$(printf '{"total":%d,"repos":%s}' "${#repos[@]}" "$repos_array")"
-        emit_structured "$(build_json_envelope "list" "$data_json")"
+        emit_structured "$(build_json_envelope "list" "$data_json" '{"exit_code":0}')"
         return 0
     fi
 
@@ -9427,6 +13233,10 @@ cmd_list() {
 cmd_doctor() {
     local issues=0
     local review_flag="auto"
+    local git_present=false gh_present=false gh_authenticated=false
+    local git_version="" gh_version="" gh_user="" gum_version="" ntm_version="" claude_ver=""
+    local config_present=false projects_present=false projects_writable=false
+    local review_issues=0
 
     for arg in "${ARGS[@]}"; do
         case "$arg" in
@@ -9439,7 +13249,7 @@ cmd_doctor() {
 
     # Check git
     if command -v git &>/dev/null; then
-        local git_version
+        git_present=true
         git_version=$(git --version | sed 's/git version //')
         printf '%b\n' "${GREEN}[OK]${RESET} git: $git_version" >&2
     else
@@ -9449,9 +13259,10 @@ cmd_doctor() {
 
     # Check gh CLI
     if command -v gh &>/dev/null; then
-        local gh_version gh_user
+        gh_present=true
         gh_version=$(gh --version | head -1 | awk '{print $3}')
         if gh auth status &>/dev/null; then
+            gh_authenticated=true
             gh_user=$(gh api user --jq '.login' 2>/dev/null || echo "unknown")
             printf '%b\n' "${GREEN}[OK]${RESET} gh: $gh_version (authenticated as $gh_user)" >&2
         else
@@ -9464,19 +13275,26 @@ cmd_doctor() {
 
     # Check config directory
     if [[ -d "$RU_CONFIG_DIR" ]]; then
+        config_present=true
         printf '%b\n' "${GREEN}[OK]${RESET} Config: $RU_CONFIG_DIR" >&2
     else
         printf '%b\n' "${YELLOW}[??]${RESET} Config: not initialized (run: ru init)" >&2
     fi
 
     # Check repos configured
-    local repo_count=0
-    if [[ -d "$RU_CONFIG_DIR/repos.d" ]]; then
-        while IFS= read -r _; do
-            ((repo_count++))
-        done < <(get_all_repos 2>/dev/null)
+    local repo_count=0 configured_repos repos_readable=true repo_spec_line
+    if configured_repos=$(get_all_repos); then
+        while IFS= read -r repo_spec_line; do
+            [[ -z "$repo_spec_line" ]] || ((repo_count++))
+        done < <(printf '%s\n' "$configured_repos")
+    else
+        repos_readable=false
+        repo_count=null
+        ((issues++))
     fi
-    if [[ $repo_count -gt 0 ]]; then
+    if [[ "$repos_readable" == false ]]; then
+        printf '%b\n' "${RED}[!!]${RESET} Repos: configuration could not be read" >&2
+    elif [[ $repo_count -gt 0 ]]; then
         printf '%b\n' "${GREEN}[OK]${RESET} Repos: $repo_count configured" >&2
     else
         printf '%b\n' "${YELLOW}[??]${RESET} Repos: none configured" >&2
@@ -9484,7 +13302,9 @@ cmd_doctor() {
 
     # Check projects directory
     if [[ -d "$PROJECTS_DIR" ]]; then
+        projects_present=true
         if [[ -w "$PROJECTS_DIR" ]]; then
+            projects_writable=true
             printf '%b\n' "${GREEN}[OK]${RESET} Projects: $PROJECTS_DIR (writable)" >&2
         else
             printf '%b\n' "${RED}[!!]${RESET} Projects: $PROJECTS_DIR (not writable)" >&2
@@ -9496,7 +13316,6 @@ cmd_doctor() {
 
     # Check gum (optional)
     if command -v gum &>/dev/null; then
-        local gum_version
         gum_version=$(gum --version 2>/dev/null | head -1 || echo "unknown")
         printf '%b\n' "${GREEN}[OK]${RESET} gum: $gum_version" >&2
     else
@@ -9506,7 +13325,6 @@ cmd_doctor() {
     # Check nhm (optional, for ai-sync and dep-update; fork, arosl: ntm's
     # herdr counterpart)
     if command -v nhm &>/dev/null; then
-        local ntm_version
         ntm_version=$(nhm --version 2>/dev/null | head -1 || echo "unknown")
         printf '%b\n' "${GREEN}[OK]${RESET} nhm: $ntm_version" >&2
     else
@@ -9515,7 +13333,6 @@ cmd_doctor() {
 
     # Check claude-code (optional, for ai-sync and dep-update)
     if command -v claude &>/dev/null; then
-        local claude_ver
         claude_ver=$(claude --version 2>/dev/null | head -1 || echo "unknown")
         printf '%b\n' "${GREEN}[OK]${RESET} claude-code: $claude_ver" >&2
     else
@@ -9551,8 +13368,6 @@ cmd_doctor() {
         echo "" >&2
         log_info "Review Prerequisites"
         echo "────────────────────────────────────────" >&2
-
-        local review_issues=0
 
         if command -v claude &>/dev/null; then
             local claude_version claude_help
@@ -9651,12 +13466,22 @@ cmd_doctor() {
 
     echo "" >&2
 
+    local doctor_code=0
     if [[ $issues -eq 0 ]]; then
         log_success "All checks passed!"
     else
         log_warn "$issues issue(s) found"
-        exit 3
+        doctor_code=3
     fi
+    if [[ "$JSON_OUTPUT" == true ]]; then
+        local doctor_data
+        doctor_data=$(printf '{"issues":%s,"tools":{"git":{"installed":%s,"version":"%s"},"gh":{"installed":%s,"version":"%s","authenticated":%s,"user":"%s"},"gum":{"version":"%s"},"ntm":{"version":"%s"},"claude":{"version":"%s"}},"config":{"path":"%s","exists":%s,"repo_count":%s},"projects":{"path":"%s","exists":%s,"writable":%s},"review":{"checked":%s,"issues":%s}}' \
+            "$issues" "$git_present" "$(json_escape "$git_version")" "$gh_present" "$(json_escape "$gh_version")" "$gh_authenticated" "$(json_escape "$gh_user")" \
+            "$(json_escape "$gum_version")" "$(json_escape "$ntm_version")" "$(json_escape "$claude_ver")" \
+            "$(json_escape "$RU_CONFIG_DIR")" "$config_present" "$repo_count" "$(json_escape "$PROJECTS_DIR")" "$projects_present" "$projects_writable" "$run_review_checks" "$review_issues")
+        emit_structured "$(build_json_envelope doctor "$doctor_data" "{\"exit_code\":$doctor_code}")"
+    fi
+    return "$doctor_code"
 }
 
 cmd_self_update() {
@@ -9848,6 +13673,11 @@ cmd_config() {
             --set=*)
                 set_value="${arg#--set=}"
                 ;;
+            *)
+                log_error "config: Unknown option: $arg"
+                emit_command_refusal config unknown_option 4
+                return 4
+                ;;
         esac
     done
 
@@ -9857,11 +13687,23 @@ cmd_config() {
         local value="${set_value#*=}"
         if [[ "$key" == "$set_value" ]]; then
             log_error "Invalid format. Use: --set KEY=VALUE"
-            exit 4
+            [[ "$JSON_OUTPUT" != true ]] || emit_structured "$(build_json_envelope config '{"error":{"reason":"invalid_assignment"}}' '{"exit_code":4}')"
+            return 4
         fi
-        set_config_value "$key" "$value"
+        local set_code=0
+        set_config_value "$key" "$value" || set_code=$?
+        if [[ "$set_code" != 0 ]]; then
+            log_error "Failed to set $key"
+            [[ "$JSON_OUTPUT" != true ]] || emit_structured "$(build_json_envelope config '{"error":{"reason":"write_failed"}}' "{\"exit_code\":$set_code}")"
+            return "$set_code"
+        fi
         log_success "Set $key=$value"
-        return
+        if [[ "$JSON_OUTPUT" == true ]]; then
+            local assignment_data
+            assignment_data=$(printf '{"set":{"key":"%s","value":"%s"},"config_file":"%s"}' "$(json_escape "$key")" "$(json_escape "$value")" "$(json_escape "$RU_CONFIG_DIR/config")")
+            emit_structured "$(build_json_envelope config "$assignment_data" '{"exit_code":0}')"
+        fi
+        return 0
     fi
 
     # Print configuration
@@ -9871,6 +13713,7 @@ cmd_config() {
     echo "  UPDATE_STRATEGY=$UPDATE_STRATEGY" >&2
     echo "  AUTOSTASH=$AUTOSTASH" >&2
     echo "  PARALLEL=$PARALLEL" >&2
+    echo "  TIMEOUT=$GIT_TIMEOUT" >&2
     echo "" >&2
     log_info "Config file: $RU_CONFIG_DIR/config"
     log_info "Repos file:  $RU_CONFIG_DIR/repos.d/public.txt (and private.txt)"
@@ -9880,6 +13723,19 @@ cmd_config() {
         log_info "Config file contents:"
         cat "$RU_CONFIG_DIR/config" >&2
     fi
+    if [[ "$JSON_OUTPUT" == true ]]; then
+        local config_data file_contents=""
+        if [[ "$print_mode" == true && -f "$RU_CONFIG_DIR/config" ]]; then
+            if ! file_contents=$(cat "$RU_CONFIG_DIR/config"); then
+                emit_structured "$(build_json_envelope config '{"error":{"reason":"read_failed"}}' '{"exit_code":3}')"
+                return 3
+            fi
+        fi
+        config_data=$(printf '{"resolved":{"PROJECTS_DIR":"%s","LAYOUT":"%s","UPDATE_STRATEGY":"%s","AUTOSTASH":"%s","PARALLEL":"%s","TIMEOUT":"%s"},"config_file":"%s","file_contents":"%s"}' \
+            "$(json_escape "$PROJECTS_DIR")" "$(json_escape "$LAYOUT")" "$(json_escape "$UPDATE_STRATEGY")" "$(json_escape "$AUTOSTASH")" "$(json_escape "$PARALLEL")" "$(json_escape "$GIT_TIMEOUT")" "$(json_escape "$RU_CONFIG_DIR/config")" "$(json_escape "$file_contents")")
+        emit_structured "$(build_json_envelope config "$config_data" '{"exit_code":0}')"
+    fi
+    return 0
 }
 
 #------------------------------------------------------------------------------
@@ -10022,7 +13878,7 @@ _prune_inspect_orphan() {
     out=$(_prune_git "$phys" config --file "$phys/.git/config" --includes --get-all remote.origin.url 2>/dev/null)
     rc=$?
     if [[ $rc -eq 0 ]]; then
-        mapfile -t raw_urls <<< "$out"
+        run_with_input "$out" mapfile -t raw_urls
     elif [[ $rc -ne 1 ]]; then
         printf 'error\tcannot read .git/config\n'
         return 0
@@ -10037,7 +13893,7 @@ _prune_inspect_orphan() {
     local u key
     if [[ ${#raw_urls[@]} -gt 0 && "$repo_ok" == "true" ]]; then
         if out=$(_prune_git "$phys" remote get-url --all origin 2>/dev/null); then
-            mapfile -t -O "${#raw_urls[@]}" raw_urls <<< "$out"
+            run_with_input "$out" mapfile -t -O "${#raw_urls[@]}" raw_urls
         fi
     fi
     for u in ${raw_urls[@]+"${raw_urls[@]}"}; do
@@ -10148,8 +14004,8 @@ _prune_inspect_worktree() {
         return 1
     fi
     local changed untracked
-    untracked=$(grep -c '^?? ' <<< "$out")
-    changed=$(grep -c -v -e '^?? ' -e '^$' <<< "$out")
+    untracked=$(run_with_input "$out" grep -c '^?? ')
+    changed=$(run_with_input "$out" grep -c -v -e '^?? ' -e '^$')
     ((changed > 0)) && printf 'unsaved\t%s%d uncommitted change(s)\n' "$prefix" "$changed"
     ((untracked > 0)) && printf 'unsaved\t%s%d untracked path(s)\n' "$prefix" "$untracked"
 
@@ -10191,8 +14047,8 @@ _prune_inspect_worktree() {
     fi
     # Stale entries (folder already gone) are 'prunable' and do not count
     local trees stale
-    trees=$(grep -c '^worktree ' <<< "$out")
-    stale=$(grep -c '^prunable' <<< "$out")
+    trees=$(run_with_input "$out" grep -c '^worktree ')
+    stale=$(run_with_input "$out" grep -c '^prunable')
     ((trees - stale > 1)) && printf 'unsaved\t%s%d linked worktree(s) depend on it\n' "$prefix" "$((trees - stale - 1))"
     return 0
 }
@@ -10217,7 +14073,7 @@ _prune_inspect_refs() {
         if out=$(_prune_git "$dir" ${gopts[@]+"${gopts[@]}"} stash list 2>/dev/null); then
             while IFS= read -r line; do
                 [[ -n "$line" ]] && ((stashes++))
-            done <<< "$out"
+            done < <(printf '%s\n' "$out")
         fi
         ((stashes < 1)) && stashes=1
         printf 'unsaved\t%s%d stash(es)\n' "$prefix" "$stashes"
@@ -10288,6 +14144,24 @@ cmd_prune() {
     local archive_mode="false"
     local delete_mode="false"
     local force_mode="false"
+    local prune_json_array='[]' prune_operations='[]' prune_total=0
+    local prune_completed=0 prune_kept=0 prune_inventory_complete=false prune_aborted=false
+    emit_prune_result() {
+        [[ "$JSON_OUTPUT" == true ]] || return 0
+        local code="$1" reason="${2:-}" mode=list error=null data
+        [[ "$archive_mode" != true ]] || mode=archive
+        [[ "$delete_mode" != true ]] || mode=delete
+        [[ -z "$reason" ]] || error="{\"reason\":\"$(json_escape "$reason")\"}"
+        data=$(printf '{"mode":"%s","dry_run":%s,"total":%s,"orphans":%s,"inventory_complete":%s,"completed":%s,"kept":%s,"aborted":%s,"operations":%s,"error":%s}' \
+            "$mode" "${DRY_RUN:-false}" "$prune_total" "$prune_json_array" "$prune_inventory_complete" "$prune_completed" "$prune_kept" "$prune_aborted" "$prune_operations" "$error")
+        emit_structured "$(build_json_envelope prune "$data" "{\"exit_code\":$code}")"
+    }
+    record_prune_operation() {
+        local path="$1" status="$2" destination="${3:-}" row
+        row=$(printf '{"path":"%s","status":"%s","destination":"%s"}' "$(json_escape "$path")" "$status" "$(json_escape "$destination")")
+        if [[ "$prune_operations" == '[]' ]]; then prune_operations="[$row]";
+        else prune_operations="${prune_operations%]},$row]"; fi
+    }
 
     # Parse arguments
     for arg in "${ARGS[@]}"; do
@@ -10297,7 +14171,8 @@ cmd_prune() {
             --force) force_mode="true" ;;
             -*)
                 log_error "Unknown prune option: $arg"
-                exit 4
+                emit_prune_result 4 unknown_option
+                return 4
                 ;;
         esac
     done
@@ -10305,18 +14180,21 @@ cmd_prune() {
     # Check for conflicting options
     if [[ "$archive_mode" == "true" && "$delete_mode" == "true" ]]; then
         log_error "Cannot use both --archive and --delete"
-        exit 4
+        emit_prune_result 4 conflicting_modes
+        return 4
     fi
 
     # Check projects directory exists
     if [[ ! -d "$PROJECTS_DIR" ]]; then
         log_warn "Projects directory does not exist: $PROJECTS_DIR"
+        prune_inventory_complete=true
+        emit_prune_result 0
         return 0
     fi
 
     # Build list of expected paths from config
     local configured_paths
-    configured_paths=$(mktemp_file) || { log_error "Failed to create temp file"; return 3; }
+    configured_paths=$(mktemp_file) || { log_error "Failed to create temp file"; emit_prune_result 3 temporary_file_failed; return 3; }
     # shellcheck disable=SC2064  # Immediate expansion is intentional - path is already known
     trap "rm -f \"$configured_paths\"" RETURN
 
@@ -10384,7 +14262,8 @@ cmd_prune() {
                 log_error "Refusing to archive or delete while ${#unreadable_lists[@]} repo list file(s) cannot be read"
                 log_info "Check that the list exists and is readable (ru init creates it), then re-run prune."
             fi
-            exit 4
+            emit_prune_result 4 unresolved_configuration
+            return 4
         fi
     fi
 
@@ -10394,7 +14273,8 @@ cmd_prune() {
     if [[ ! -s "$configured_paths" && ( "$archive_mode" == "true" || "$delete_mode" == "true" ) ]]; then
         log_error "Refusing to archive or delete: no repos are configured in ${repos_dir}"
         log_info "Add repos (ru add) or check which config ru is reading, then re-run prune."
-        exit 4
+        emit_prune_result 4 no_configured_repositories
+        return 4
     fi
 
     # Find all git repositories in projects directory
@@ -10523,7 +14403,7 @@ cmd_prune() {
     local use_ids="false" id_out
     local -a id_list=()
     if [[ ${#maybe_orphans[@]} -gt 0 ]] && id_out=$(_prune_identity_keys ${id_paths[@]+"${id_paths[@]}"}); then
-        [[ -n "$id_out" ]] && mapfile -t id_list <<< "$id_out"
+        [[ -n "$id_out" ]] && run_with_input "$id_out" mapfile -t id_list
         if [[ ${#id_list[@]} -eq ${#id_paths[@]} ]]; then
             use_ids="true"
             for i in "${!id_paths[@]}"; do
@@ -10584,6 +14464,8 @@ cmd_prune() {
     # Report results
     if [[ ${#orphans[@]} -eq 0 ]]; then
         log_success "No orphan repositories found"
+        prune_inventory_complete=true
+        emit_prune_result 0
         return 0
     fi
 
@@ -10640,7 +14522,7 @@ cmd_prune() {
         if [[ -n "${orphan_precious[$orphan]:-}" ]]; then
             local -a precious_items=()
             local precious_list="" pi
-            mapfile -t precious_items <<< "${orphan_precious[$orphan]}"
+            run_with_input "${orphan_precious[$orphan]}" mapfile -t precious_items
             for pi in "${!precious_items[@]}"; do
                 if ((pi == 5)); then
                     precious_list+=", +$(( ${#precious_items[@]} - 5 )) more"
@@ -10679,7 +14561,7 @@ cmd_prune() {
                     [[ "$item_first" == "true" ]] || json_array+=","
                     item_first="false"
                     json_array+="\"$(json_escape "$item")\""
-                done <<< "${orphan_unsaved[$path]}"
+                done < <(printf '%s\n' "${orphan_unsaved[$path]}")
                 json_array+="]"
             fi
             if [[ -n "${orphan_precious[$path]:-}" ]]; then
@@ -10689,13 +14571,13 @@ cmd_prune() {
                     [[ "$p_first" == "true" ]] || json_array+=","
                     p_first="false"
                     json_array+="\"$(json_escape "$p_item")\""
-                done <<< "${orphan_precious[$path]}"
+                done < <(printf '%s\n' "${orphan_precious[$path]}")
                 json_array+="]"
             fi
             json_array+="}"
         done
         json_array+="]"
-        echo "$json_array"
+        prune_json_array="$json_array"
     else
         log_info "Found ${#orphans[@]} orphan repository(s):"
         for path in "${orphans[@]}"; do
@@ -10710,6 +14592,9 @@ cmd_prune() {
         done
     fi
 
+    prune_total=${#orphans[@]}
+    prune_inventory_complete=true
+
     # Split into the orphans the requested mode acts on and those it keeps
     local -a targets=() kept=()
     if [[ "$archive_mode" == "true" || "$delete_mode" == "true" ]]; then
@@ -10723,6 +14608,7 @@ cmd_prune() {
             else
                 log_warn "Skipping $path: $blockers"
                 kept+=("$path")
+                record_prune_operation "$path" kept
             fi
         done
         if [[ "$delete_mode" == "true" ]]; then
@@ -10733,18 +14619,33 @@ cmd_prune() {
             done
         fi
         if [[ ${#kept[@]} -gt 0 ]]; then
+            prune_kept=${#kept[@]}
             log_info "Kept ${#kept[@]} orphan(s) listed above; check them, then re-run with --force to include them."
         fi
         if [[ ${#targets[@]} -eq 0 ]]; then
             log_warn "Nothing to prune: every orphan was kept"
+            emit_prune_result 1 all_orphans_kept
             return 1
         fi
+    fi
+
+    # A globally parsed --dry-run must never reach either mutation branch.
+    if [[ "${DRY_RUN:-false}" == true ]]; then
+        local preview_mode=archive
+        [[ "$delete_mode" != true ]] || preview_mode=delete
+        log_info "Dry run: would $preview_mode ${#targets[@]} orphan(s)"
+        emit_prune_result 0
+        return 0
     fi
 
     # Handle archive mode
     if [[ "$archive_mode" == "true" ]]; then
         local archive_dir="${RU_STATE_DIR}/archived"
-        mkdir -p "$archive_dir"
+        if ! mkdir -p "$archive_dir"; then
+            log_error "Failed to create archive directory: $archive_dir"
+            emit_prune_result 3 archive_directory_failed
+            return 3
+        fi
 
         log_info "Archiving ${#targets[@]} orphan(s) to $archive_dir"
         local archived=0
@@ -10766,13 +14667,18 @@ cmd_prune() {
             if mv -- "$path" "$dest" 2>/dev/null; then
                 log_step "Archived: $name -> $dest"
                 ((archived++))
+                record_prune_operation "$path" archived "$dest"
             else
                 log_error "Failed to archive: $path"
+                record_prune_operation "$path" failed "$dest"
             fi
         done
         log_success "Archived $archived orphan(s)"
-        [[ $archived -eq ${#targets[@]} && ${#kept[@]} -eq 0 ]] || return 1
-        return 0
+        prune_completed=$archived
+        local archive_code=0
+        [[ $archived -eq ${#targets[@]} && ${#kept[@]} -eq 0 ]] || archive_code=1
+        emit_prune_result "$archive_code"
+        return "$archive_code"
     fi
 
     # Handle delete mode
@@ -10783,7 +14689,8 @@ cmd_prune() {
             if [[ ! -t 0 ]]; then
                 log_error "Cannot prompt for prune deletion confirmation (stdin is not a TTY)"
                 log_info "Re-run with --non-interactive to proceed without prompts."
-                exit 3
+                emit_prune_result 3 confirmation_requires_terminal
+                return 3
             fi
 
             log_warn "This will permanently delete ${#targets[@]} repository(s)!"
@@ -10797,6 +14704,8 @@ cmd_prune() {
             if [[ "$GUM_AVAILABLE" == "true" && -t 1 ]]; then
                 if ! gum confirm "Delete these repositories?"; then
                     log_info "Aborted"
+                    prune_aborted=true
+                    emit_prune_result 0
                     return 0
                 fi
             else
@@ -10804,6 +14713,8 @@ cmd_prune() {
                 IFS= read -r confirm
                 if [[ "$confirm" != "delete" ]]; then
                     log_info "Aborted"
+                    prune_aborted=true
+                    emit_prune_result 0
                     return 0
                 fi
             fi
@@ -10816,13 +14727,18 @@ cmd_prune() {
             if rm -rf -- "$path" 2>/dev/null; then
                 log_step "Deleted: $name"
                 ((deleted++))
+                record_prune_operation "$path" deleted
             else
                 log_error "Failed to delete: $path"
+                record_prune_operation "$path" failed
             fi
         done
         log_success "Deleted $deleted orphan(s)"
-        [[ $deleted -eq ${#targets[@]} && ${#kept[@]} -eq 0 ]] || return 1
-        return 0
+        prune_completed=$deleted
+        local delete_code=0
+        [[ $deleted -eq ${#targets[@]} && ${#kept[@]} -eq 0 ]] || delete_code=1
+        emit_prune_result "$delete_code"
+        return "$delete_code"
     fi
 
     # Default: just list (dry run)
@@ -10835,6 +14751,8 @@ cmd_prune() {
     if [[ $flagged -gt 0 ]]; then
         log_info "$flagged orphan(s) have notes above: a clone of a configured repo is kept by --archive and --delete, unsaved work by --delete, unless --force is given"
     fi
+    emit_prune_result 0
+    return 0
 }
 
 #------------------------------------------------------------------------------
@@ -11072,7 +14990,8 @@ is_file_denied() {
     fi
     if [[ -n "${AGENT_SWEEP_DENYLIST_EXTRA:-}" ]]; then
         # Split space-separated extra patterns
-        read -ra extra <<<"$AGENT_SWEEP_DENYLIST_EXTRA"
+        local -a extra
+        run_with_input "$AGENT_SWEEP_DENYLIST_EXTRA" read -ra extra
         all_patterns+=("${extra[@]}")
     fi
 
@@ -11136,9 +15055,13 @@ get_denylist_patterns() {
         printf '%s\n' "${AGENT_SWEEP_DENYLIST_EXTRA_LOCAL[@]}"
     fi
     if [[ -n "${AGENT_SWEEP_DENYLIST_EXTRA:-}" ]]; then
-        # shellcheck disable=SC2086  # Intentional word splitting for space-separated patterns
-        printf '%s\n' $AGENT_SWEEP_DENYLIST_EXTRA
+        # Split the space-separated patterns as is_file_denied does, without
+        # letting a pattern such as *.log expand to files in the current dir.
+        local -a extra
+        run_with_input "$AGENT_SWEEP_DENYLIST_EXTRA" read -ra extra
+        [[ ${#extra[@]} -gt 0 ]] && printf '%s\n' "${extra[@]}"
     fi
+    return 0
 }
 
 # Detect which review driver to use
@@ -11228,16 +15151,15 @@ load_review_driver() {
 # Returns: JSON object with capability flags
 driver_capabilities() {
     # Base implementation - drivers override this
-    cat <<EOF
-{
-  "name": "${LOADED_DRIVER:-unknown}",
+    printf '{
+  "name": "%s",
   "parallel_sessions": true,
   "activity_detection": false,
   "health_monitoring": false,
   "question_routing": true,
   "max_concurrent": 4
 }
-EOF
+' "${LOADED_DRIVER:-unknown}"
 }
 
 # Start a new Claude Code session in a worktree
@@ -11271,13 +15193,12 @@ driver_get_session_state() {
     local session_id="$1"
 
     # Stub - drivers must implement
-    cat <<EOF
-{
-  "session_id": "$session_id",
+    printf '{
+  "session_id": "%s",
   "state": "unknown",
   "error": "driver_get_session_state not implemented"
 }
-EOF
+' "$session_id"
     return 1
 }
 
@@ -11358,50 +15279,72 @@ local_driver_start_session() {
     ensure_dir "$ru_dir"
 
     local log_file="$ru_dir/session.log"
-    local event_pipe="$ru_dir/events.pipe"
+    local exit_file="$ru_dir/session.exit"
+    local runner_script="$ru_dir/run-session.sh"
     local state_file="$ru_dir/session.state"
 
-    # Create named pipe for event streaming
-    rm -f "$event_pipe"
-    if ! mkfifo "$event_pipe" 2>/dev/null; then
-        log_error "Failed to create event pipe: $event_pipe"
-        return 1
-    fi
+    rm -f "$exit_file" "$ru_dir/events.pipe"
+    touch "$log_file"
+
+    local started_at
+    started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 
     # Initialize state file
-    cat > "$state_file" <<EOF
-{
-  "session_id": "$session_name",
-  "state": "starting",
-  "started_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-}
-EOF
+    if command -v jq &>/dev/null; then
+        jq -n --arg sid "$session_name" --arg started_at "$started_at" \
+            '{session_id:$sid,state:"starting",started_at:$started_at}' > "$state_file"
+    else
+        local esc_sid
+        esc_sid=$(json_escape "$session_name")
+        printf '{\n  "session_id": "%s",\n  "state": "starting",\n  "started_at": "%s"\n}\n' \
+            "$esc_sid" "$started_at" > "$state_file"
+    fi
 
     # Build claude command with stream-json output (shell-escaped args)
     local -a claude_args=(claude -p "$prompt" --output-format stream-json)
-    local claude_cmd=""
+    local claude_cmd="" q_log="" q_exit="" q_runner="" q_path=""
     printf -v claude_cmd '%q ' "${claude_args[@]}"
     claude_cmd="${claude_cmd% }"
+    printf -v q_log '%q' "$log_file"
+    printf -v q_exit '%q' "$exit_file"
+    printf -v q_runner '%q' "$runner_script"
+    printf -v q_path '%q' "$PATH"
 
-    # Create tmux session running claude
-    if ! tmux new-session -d -s "$session_name" -c "$wt_path" \
-        "exec bash -c \"$claude_cmd 2>&1 | tee \\\"$log_file\\\" > \\\"$event_pipe\\\"\""; then
+    # Write direct log runner so stdout/stderr stream to session.log without FIFO deadlock
+    # and provider exit status is durably captured in session.exit.
+    local script_header
+    script_header="#""!/usr/bin/env bash"
+    printf '%s\n' \
+        "$script_header" \
+        'set -o pipefail' \
+        "export PATH=${q_path}" \
+        'rc=0' \
+        "${claude_cmd} >> ${q_log} 2>&1 || rc=\$?" \
+        "printf '%d\n' \"\$rc\" > ${q_exit}" \
+        'exit "$rc"' > "$runner_script"
+    chmod 700 "$runner_script" 2>/dev/null || true
+
+    # Create tmux session running the direct log runner
+    if ! tmux new-session -d -s "$session_name" -c "$wt_path" "bash ${q_runner}"; then
         log_error "Failed to create tmux session: $session_name"
-        rm -f "$event_pipe"
         return 1
     fi
 
     # Update state to running
-    cat > "$state_file" <<EOF
-{
-  "session_id": "$session_name",
-  "state": "generating",
-  "worktree": "$wt_path",
-  "log_file": "$log_file",
-  "event_pipe": "$event_pipe",
-  "started_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-}
-EOF
+    started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    if command -v jq &>/dev/null; then
+        jq -n --arg sid "$session_name" --arg wt "$wt_path" --arg log_file "$log_file" \
+            --arg exit_file "$exit_file" --arg started_at "$started_at" \
+            '{session_id:$sid,state:"generating",worktree:$wt,log_file:$log_file,exit_file:$exit_file,started_at:$started_at}' > "$state_file"
+    else
+        local esc_sid esc_wt esc_log esc_exit
+        esc_sid=$(json_escape "$session_name")
+        esc_wt=$(json_escape "$wt_path")
+        esc_log=$(json_escape "$log_file")
+        esc_exit=$(json_escape "$exit_file")
+        printf '{\n  "session_id": "%s",\n  "state": "generating",\n  "worktree": "%s",\n  "log_file": "%s",\n  "exit_file": "%s",\n  "started_at": "%s"\n}\n' \
+            "$esc_sid" "$esc_wt" "$esc_log" "$esc_exit" "$started_at" > "$state_file"
+    fi
 
     # Return session info on stdout
     cat "$state_file"
@@ -11429,15 +15372,33 @@ local_driver_send_to_session() {
 local_driver_get_session_state() {
     local session_id="$1"
 
+    # Check durable exit marker first so non-zero provider exits are never misreported as complete
+    if declare -f get_worktree_for_session &>/dev/null; then
+        local wt_path=""
+        wt_path=$(get_worktree_for_session "$session_id" 2>/dev/null || echo "")
+        if [[ -n "$wt_path" && -f "$wt_path/.ru/session.exit" ]]; then
+            local recorded_rc=""
+            recorded_rc=$(tr -d '[:space:]' < "$wt_path/.ru/session.exit" 2>/dev/null || echo "")
+            if [[ "$recorded_rc" =~ ^[0-9]+$ ]]; then
+                if [[ "$recorded_rc" -ne 0 ]]; then
+                    printf '{\n  "session_id": "%s",\n  "state": "error",\n  "exit_code": %s,\n  "reason": "session command exited with code %s"\n}\n' \
+                        "$session_id" "$recorded_rc" "$recorded_rc"
+                    return 0
+                fi
+                printf '{\n  "session_id": "%s",\n  "state": "complete",\n  "exit_code": 0\n}\n' "$session_id"
+                return 0
+            fi
+        fi
+    fi
+
     # Check if tmux session exists
     if ! tmux has-session -t "$session_id" 2>/dev/null; then
-        cat <<EOF
-{
-  "session_id": "$session_id",
+        printf '{
+  "session_id": "%s",
   "state": "dead",
   "reason": "tmux session not found"
 }
-EOF
+' "$session_id"
         return 0
     fi
 
@@ -11446,32 +15407,31 @@ EOF
     pane_pid=$(tmux list-panes -t "$session_id" -F "#{pane_pid}" 2>/dev/null | head -1)
 
     if [[ -z "$pane_pid" ]]; then
-        cat <<EOF
-{
-  "session_id": "$session_id",
+        printf '{
+  "session_id": "%s",
   "state": "unknown",
   "reason": "no pane found"
 }
-EOF
+' "$session_id"
         return 0
     fi
 
     # Check if child process (claude) is running
     local children
-    children=$(pgrep -P "$pane_pid" 2>/dev/null | wc -l)
+    children=$(pgrep -P "$pane_pid" 2>/dev/null | wc -l | tr -d ' ')
+    [[ "$children" =~ ^[0-9]+$ ]] || children=0
 
     local state="generating"
     if [[ "$children" -eq 0 ]]; then
         state="complete"
     fi
 
-    cat <<EOF
-{
-  "session_id": "$session_id",
-  "state": "$state",
-  "pane_pid": $pane_pid
+    printf '{
+  "session_id": "%s",
+  "state": "%s",
+  "pane_pid": %s
 }
-EOF
+' "$session_id" "$state" "$pane_pid"
     return 0
 }
 
@@ -11567,11 +15527,19 @@ parse_stream_json_event() {
 #   0 if AskUserQuestion found, 1 otherwise
 detect_ask_user_question() {
     local event_data="$1"
+    [[ -n "$event_data" ]] || return 1
 
-    # Check if any content block is AskUserQuestion
-    echo "$event_data" | jq -e \
-        '.[] | select(.type == "tool_use" and .name == "AskUserQuestion")' \
-        >/dev/null 2>&1
+    local jq_ask_find="
+        def blocks:
+            if type == \"array\" then .[]
+            elif type == \"object\" then
+                ., (.message.content[]? // empty), (.content[]? // empty)
+            else empty end;
+        (fromjson? // ([split(\"\\n\")[] | fromjson?]))
+        | blocks
+        | select(type == \"object\" and .type == \"tool_use\" and .name == \"AskUserQuestion\")
+    "
+    echo "$event_data" | jq -R -s -e "[$jq_ask_find] | length > 0" >/dev/null 2>&1
 }
 
 # Extract question information from AskUserQuestion tool use
@@ -11582,22 +15550,24 @@ detect_ask_user_question() {
 extract_question_info() {
     local event_data="$1"
 
-    # Extract the AskUserQuestion input
-    local question_input
-    question_input=$(echo "$event_data" | jq -c \
-        '[.[] | select(.name == "AskUserQuestion")] | .[0].input // {}')
-
-    # Parse first question (usually only one)
-    local tool_use_id
-    tool_use_id=$(echo "$event_data" | jq -r \
-        '[.[] | select(.name == "AskUserQuestion")] | .[0].id // ""')
-
-    # Format for queue
-    echo "$question_input" | jq --arg tool_id "$tool_use_id" '{
-        questions: .questions,
-        tool_use_id: $tool_id,
-        detected_at: (now | todate)
-    }'
+    local jq_extract="
+        def blocks:
+            if type == \"array\" then .[]
+            elif type == \"object\" then
+                ., (.message.content[]? // empty), (.content[]? // empty)
+            else empty end;
+        [
+            (fromjson? // ([split(\"\\n\")[] | fromjson?]))
+            | blocks
+            | select(type == \"object\" and .type == \"tool_use\" and .name == \"AskUserQuestion\")
+        ] | (.[0] // {})
+        | {
+            questions: (.input.questions // []),
+            tool_use_id: (.id // \"\"),
+            detected_at: (now | todate)
+        }
+    "
+    echo "$event_data" | jq -R -s "$jq_extract" 2>/dev/null
 }
 
 # Detect questions in plain text output (fallback detection)
@@ -12047,7 +16017,12 @@ calculate_output_velocity() {
         prev_size=0
     fi
 
-    file_size=$(stat -c%s "$pipe_log" 2>/dev/null || stat -f%z "$pipe_log" 2>/dev/null || echo "0")
+    if declare -f get_file_size_bytes &>/dev/null; then
+        file_size=$(get_file_size_bytes "$pipe_log")
+    else
+        file_size=$(stat -c %s "$pipe_log" 2>/dev/null || stat -f %z "$pipe_log" 2>/dev/null || echo "0")
+    fi
+    [[ "$file_size" =~ ^[0-9]+$ ]] || file_size=0
 
     # Save current size for next call
     echo "$file_size" > "$prev_size_file"
@@ -12084,7 +16059,12 @@ get_last_output_time() {
 
     # Get file modification time
     local mtime
-    mtime=$(stat -c%Y "$pipe_log" 2>/dev/null || stat -f%m "$pipe_log" 2>/dev/null || echo "0")
+    if declare -f get_file_mtime_epoch &>/dev/null; then
+        mtime=$(get_file_mtime_epoch "$pipe_log")
+    else
+        mtime=$(stat -c %Y "$pipe_log" 2>/dev/null || stat -f %m "$pipe_log" 2>/dev/null || echo "0")
+    fi
+    [[ "$mtime" =~ ^[0-9]+$ ]] || mtime=0
     echo "$mtime"
 }
 
@@ -12163,8 +16143,25 @@ session_has_result() {
         return 1
     fi
 
-    # Check for result event in stream-json output
-    if grep -q '"type":"result"' "$pipe_log" 2>/dev/null; then
+    if command -v jq &>/dev/null; then
+        if jq -R -s -e '
+            [split("\n")[] | fromjson? | select(type == "object" and .type == "result")]
+            | length > 0 and (
+                .[-1] as $last
+                | ($last.is_error != true)
+                and (($last.status // "") != "error")
+                and ($last.success != false)
+                and ((($last.subtype // "") | tostring | startswith("error")) | not)
+            )
+        ' "$pipe_log" >/dev/null 2>&1; then
+            return 0
+        fi
+        return 1
+    fi
+
+    # Fallback when jq is unavailable: require a result line without explicit error flags
+    if grep -E '"type"[[:space:]]*:[[:space:]]*"result"' "$pipe_log" 2>/dev/null \
+        | grep -vqE '"is_error"[[:space:]]*:[[:space:]]*true|"status"[[:space:]]*:[[:space:]]*"error"|"success"[[:space:]]*:[[:space:]]*false'; then
         return 0
     fi
 
@@ -12185,6 +16182,27 @@ session_has_error() {
 
     if [[ -z "$pipe_log" || ! -f "$pipe_log" ]]; then
         return 1
+    fi
+
+    # Detect structured stream-json error result events before generic regexes
+    if command -v jq &>/dev/null; then
+        if jq -R -s -e '
+            [split("\n")[] | fromjson? | select(type == "object" and .type == "result")]
+            | length > 0 and (
+                .[-1] as $last
+                | ($last.is_error == true)
+                or (($last.status // "") == "error")
+                or ($last.success == false)
+                or ((($last.subtype // "") | tostring | startswith("error")))
+            )
+        ' "$pipe_log" >/dev/null 2>&1; then
+            echo "result_error" >&2
+            return 0
+        fi
+    elif grep -E '"type"[[:space:]]*:[[:space:]]*"result"' "$pipe_log" 2>/dev/null \
+        | grep -qE '"is_error"[[:space:]]*:[[:space:]]*true|"status"[[:space:]]*:[[:space:]]*"error"|"success"[[:space:]]*:[[:space:]]*false'; then
+        echo "result_error" >&2
+        return 0
     fi
 
     local pattern
@@ -12356,6 +16374,11 @@ apply_state_hysteresis() {
 #   0 on success
 handle_waiting_session() {
     local session_id="$1"
+    local repo_id="${2:-}"
+
+    if [[ -z "$repo_id" ]]; then
+        repo_id=$(get_repo_for_session "$session_id" 2>/dev/null || echo "")
+    fi
 
     # Get wait reason
     local pipe_log
@@ -12365,21 +16388,31 @@ handle_waiting_session() {
         recent_output=$(tail -c 2000 "$pipe_log" 2>/dev/null || true)
     fi
 
-    local wait_info
-    wait_info=$(detect_wait_reason "$session_id" "" "$recent_output")
+    local wait_info reason jq_reason
+    jq_reason=".reason // \"unknown\""
+    wait_info=$(detect_wait_reason "$session_id" "$recent_output" "$recent_output")
+    reason=$(echo "$wait_info" | jq -r "$jq_reason" 2>/dev/null || echo "unknown")
+    [[ -z "$reason" ]] && reason="unknown"
 
-    # Log the waiting state
-    log_verbose "Session $session_id waiting: $(echo "$wait_info" | jq -r '.reason // "unknown"')"
+    log_verbose "Session $session_id waiting: $reason"
 
-    # Queue question if it's an ask_user_question
-    local reason
-    reason=$(echo "$wait_info" | jq -r '.reason // "unknown"')
+    if [[ "${REVIEW_NON_INTERACTIVE:-false}" == "true" ]]; then
+        case "$reason" in
+            ask_user_question|agent_question_text|external_prompt)
+                if declare -f handle_question_non_interactive &>/dev/null; then
+                    local ni_rc=0
+                    handle_question_non_interactive "$wait_info" "$session_id" || ni_rc=$?
+                    return "$ni_rc"
+                fi
+                return 3
+                ;;
+        esac
+    fi
 
-    if [[ "$reason" == "ask_user_question" ]]; then
-        # Extract and queue the question
-        local question_data
-        question_data=$(echo "$wait_info" | jq -c '.context // {}')
-        queue_question "$session_id" "$question_data" 2>/dev/null || true
+    if [[ "$reason" == "ask_user_question" || "$reason" == "agent_question_text" ]]; then
+        if declare -f queue_question &>/dev/null; then
+            queue_question "$session_id" "$wait_info" "$repo_id" 2>/dev/null || true
+        fi
     fi
 
     return 0
@@ -12456,24 +16489,61 @@ handle_session_error() {
 #   0 on success
 handle_session_complete() {
     local session_id="$1"
+    local repo_id="${2:-}"
+
+    HANDLE_SESSION_LAST_OUTCOME="unknown"
+    if [[ -z "$repo_id" ]]; then
+        repo_id=$(get_repo_for_session "$session_id" 2>/dev/null || echo "")
+    fi
 
     # Get worktree path for this session
-    local wt_path
+    local wt_path=""
     wt_path=$(get_worktree_for_session "$session_id" 2>/dev/null || echo "")
+    if [[ -z "$wt_path" && -n "$repo_id" ]] && declare -f get_worktree_path &>/dev/null; then
+        get_worktree_path "$repo_id" wt_path 2>/dev/null || wt_path=""
+    fi
 
     local outcome="unknown"
-    local items_count=0
+    local items_count=0 issues_count=0 prs_count=0
 
-    if [[ -n "$wt_path" ]] && [[ -d "$wt_path" ]]; then
+    if [[ -n "$wt_path" && -d "$wt_path" ]]; then
         local plan_file="$wt_path/.ru/review-plan.json"
 
         if [[ -f "$plan_file" ]]; then
-            if validate_review_plan "$plan_file" 2>/dev/null; then
-                items_count=$(jq '.items | length' "$plan_file" 2>/dev/null || echo "0")
-                log_info "Session $session_id completed: $items_count items reviewed"
-                outcome="success"
+            local validation=""
+            validation=$(validate_review_plan "$plan_file" 2>/dev/null || true)
+            if [[ "$validation" == "Valid" ]]; then
+                local identity_ok="true"
+                if [[ -n "$repo_id" ]] && declare -f validate_review_identity &>/dev/null; then
+                    local run_dir=""
+                    if declare -f get_worktrees_dir &>/dev/null; then
+                        run_dir=$(get_worktrees_dir 2>/dev/null || echo "")
+                    fi
+                    if [[ -n "$run_dir" && -f "$run_dir/mapping.json" ]]; then
+                        if ! validate_review_identity "$repo_id" "$wt_path" "$plan_file"; then
+                            identity_ok="false"
+                        fi
+                    fi
+                fi
+
+                if [[ "$identity_ok" == "true" ]]; then
+                    local jq_items=".items | length"
+                    local jq_issues="[.items[]? | select(.type == \"issue\")] | length"
+                    local jq_prs="[.items[]? | select(.type == \"pr\")] | length"
+                    items_count=$(jq -r "$jq_items" "$plan_file" 2>/dev/null || echo "0")
+                    issues_count=$(jq -r "$jq_issues" "$plan_file" 2>/dev/null || echo "0")
+                    prs_count=$(jq -r "$jq_prs" "$plan_file" 2>/dev/null || echo "0")
+                    [[ "$items_count" =~ ^[0-9]+$ ]] || items_count=0
+                    [[ "$issues_count" =~ ^[0-9]+$ ]] || issues_count=0
+                    [[ "$prs_count" =~ ^[0-9]+$ ]] || prs_count=0
+                    log_info "Session $session_id completed: $items_count items reviewed"
+                    outcome="success"
+                else
+                    log_warn "Session $session_id produced plan failing identity binding"
+                    outcome="invalid_identity"
+                fi
             else
-                log_warn "Session $session_id produced invalid plan"
+                log_warn "Session $session_id produced invalid plan: ${validation:-unknown error}"
                 outcome="invalid_plan"
             fi
         else
@@ -12485,14 +16555,16 @@ handle_session_complete() {
         outcome="no_worktree"
     fi
 
-    # Record outcome
-    record_session_outcome "$session_id" "$outcome" "$items_count" 2>/dev/null || true
+    HANDLE_SESSION_LAST_OUTCOME="$outcome"
 
-    # Clear stall counter
+    # Record outcome
+    record_session_outcome "$session_id" "$outcome" "$issues_count" "$prs_count" "$repo_id" 2>/dev/null || true
+
+    # Clear stall counter and state history
     unset "SESSION_STALL_COUNTS[$session_id]"
     unset "SESSION_STATE_HISTORY[$session_id]"
 
-    return 0
+    [[ "$outcome" == "success" ]]
 }
 
 # Record session outcome (stub - integrates with checkpoint system)
@@ -12503,17 +16575,22 @@ handle_session_complete() {
 record_session_outcome() {
     local session_id="$1"
     local outcome="$2"
-    local details="${3:-}"
+    local issues_count="${3:-0}"
+    local prs_count="${4:-0}"
+    local repo_id="${5:-}"
 
-    # Get repo ID from session mapping if available
-    local repo_id
-    repo_id=$(get_repo_for_session "$session_id" 2>/dev/null || echo "$session_id")
+    if [[ -z "$repo_id" ]]; then
+        repo_id=$(get_repo_for_session "$session_id" 2>/dev/null || echo "$session_id")
+    fi
 
-    log_debug "Session $session_id ($repo_id) outcome: $outcome ($details)"
+    [[ "$issues_count" =~ ^[0-9]+$ ]] || issues_count=0
+    [[ "$prs_count" =~ ^[0-9]+$ ]] || prs_count=0
+
+    log_debug "Session $session_id ($repo_id) outcome: $outcome (issues=$issues_count prs=$prs_count)"
 
     # If checkpoint system is available, record via that
     if type -t record_repo_outcome &>/dev/null; then
-        record_repo_outcome "$repo_id" "$outcome" "0" "${details:-0}" "0" 2>/dev/null || true
+        record_repo_outcome "$repo_id" "$outcome" "0" "$issues_count" "$prs_count" 2>/dev/null || true
     fi
 
     return 0
@@ -12611,9 +16688,9 @@ monitor_sessions() {
             local raw_state
             raw_state=$(detect_session_state_raw "$session_id")
 
-            # Apply hysteresis
-            local confirmed_state
-            confirmed_state=$(apply_state_hysteresis "$session_id" "$raw_state" "${sessions[$session_id]}")
+            # Apply hysteresis in-process so SESSION_STATE_HISTORY persists across polls
+            local confirmed_state=""
+            apply_state_hysteresis "$session_id" "$raw_state" "${sessions[$session_id]}" confirmed_state
 
             log_debug "Session $session_id: raw=$raw_state confirmed=$confirmed_state"
 
@@ -12638,7 +16715,7 @@ monitor_sessions() {
             esac
 
             sessions["$session_id"]="$confirmed_state"
-        done <<< "$session_list"
+        done < <(printf '%s\n' "$session_list")
 
         # Start new sessions if governor allows
         if declare -f governor_update &>/dev/null; then
@@ -12712,7 +16789,7 @@ get_pending_repos_from_state() {
     local repo
     while IFS= read -r repo; do
         [[ -n "$repo" ]] && _out_arr+=("$repo")
-    done <<< "$repo_list"
+    done < <(printf '%s\n' "$repo_list")
 
     return 0
 }
@@ -12741,7 +16818,7 @@ start_next_queued_session() {
         local -n _repo_items_ref="_empty_items"
     fi
 
-    # Try to start the next viable repo; skip failures without stalling the queue.
+    # Try to start the next viable repo; record failures durably without stalling the queue.
     while [[ ${#_pending_ref[@]} -gt 0 ]]; do
         # Get next repo from pending list
         local repo_id="${_pending_ref[0]}"
@@ -12752,6 +16829,12 @@ start_next_queued_session() {
         if ! get_worktree_path "$repo_id" wt_path 2>/dev/null || [[ -z "$wt_path" ]]; then
             log_warn "No worktree found for $repo_id, marking error"
             update_review_state ".repos[\"$repo_id\"].status = \"error\""
+            if declare -f record_repo_outcome &>/dev/null; then
+                record_repo_outcome "$repo_id" "no_worktree" "0" "0" "0" 2>/dev/null || true
+            fi
+            if declare -f review_orchestration_record_failure &>/dev/null; then
+                review_orchestration_record_failure "$repo_id" "no_worktree" 1
+            fi
             continue
         fi
 
@@ -12766,7 +16849,7 @@ start_next_queued_session() {
             while IFS= read -r line; do
                 # shellcheck disable=SC2190  # False positive: repo_items is indexed array, not associative
                 [[ -n "$line" ]] && repo_items+=("$line")
-            done <<< "$items_blob"
+            done < <(printf "%s\n" "$items_blob")
         fi
 
         local items_json="[]"
@@ -12782,21 +16865,35 @@ start_next_queued_session() {
             if ! load_review_driver "${REVIEW_DRIVER:-local}"; then
                 log_error "Failed to load review driver for $repo_id"
                 update_review_state ".repos[\"$repo_id\"].status = \"error\""
+                if declare -f record_repo_outcome &>/dev/null; then
+                    record_repo_outcome "$repo_id" "driver_failed" "0" "0" "0" 2>/dev/null || true
+                fi
+                if declare -f review_orchestration_record_failure &>/dev/null; then
+                    review_orchestration_record_failure "$repo_id" "driver_failed" 3
+                fi
                 return 1
             fi
             REVIEW_DRIVER_LOADED=1
         fi
 
-        # Start session via driver
-        if ! driver_start_session "$wt_path" "$session_id" "$prompt"; then
+        # Start session via driver (suppress stdout JSON so structured review output stays valid)
+        if ! driver_start_session "$wt_path" "$session_id" "$prompt" >/dev/null; then
             log_error "Failed to start session for $repo_id"
             update_review_state ".repos[\"$repo_id\"].status = \"error\""
+            if declare -f record_repo_outcome &>/dev/null; then
+                record_repo_outcome "$repo_id" "spawn_failed" "0" "0" "0" 2>/dev/null || true
+            fi
+            if declare -f review_orchestration_record_failure &>/dev/null; then
+                review_orchestration_record_failure "$repo_id" "spawn_failed" 1
+            fi
             continue
         fi
 
         # Track session
+        local started_at
+        started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
         _sessions_ref["$repo_id"]="$session_id"
-        update_review_state ".repos[\"$repo_id\"].status = \"in_progress\" | .repos[\"$repo_id\"].session_id = \"$session_id\""
+        update_review_state ".repos[\"$repo_id\"].status = \"in_progress\" | .repos[\"$repo_id\"].session_id = \"$session_id\" | .repos[\"$repo_id\"].started_at = \"$started_at\""
 
         log_info "Started session for $repo_id (${#_sessions_ref[@]} active)"
         return 0
@@ -12913,35 +17010,174 @@ prefetch_next_repos() {
 #   $1+ - Work items array (repo_id|type|number|...)
 # Returns:
 #   0 on success
-run_review_orchestration() {
+declare -gA ORCH_ACTIVE_SESSIONS=()
+declare -gA ORCH_SESSION_STATES=()
+declare -gA ORCH_QUESTION_COUNTED=()
+declare -gA ORCH_REPO_ITEMS=()
+declare -ga ORCH_PENDING_REPOS=()
+declare -ga ORCH_COMPLETED_REPOS=()
+declare -ga ORCH_FAILED_REPOS=()
+declare -ga ORCH_DEFERRED_REPOS=()
+declare -ga ORCH_EXIT_CODES=()
+declare -g ORCH_LOCK_FILE=""
+declare -g ORCH_INITIALIZED="false"
+declare -g ORCH_BUDGET_STOPPED="false"
+declare -g ORCH_TOTAL_REPOS=0
+declare -g ORCH_ITEMS_COMPLETED=0
+declare -g HANDLE_SESSION_LAST_OUTCOME="unknown"
+declare -g REVIEW_RESUME_COMPLETED_REPOS=""
+
+review_orchestration_record_failure() {
+    local repo_id="$1"
+    local reason="${2:-error}"
+    local exit_code="${3:-1}"
+
+    [[ "$ORCH_INITIALIZED" == "true" ]] || return 0
+    [[ "$exit_code" =~ ^[0-9]+$ ]] || exit_code=1
+
+    local already="false" idx=0 n_failed=${#ORCH_FAILED_REPOS[@]}
+    while (( idx < n_failed )); do
+        if [[ "${ORCH_FAILED_REPOS[$idx]}" == "$repo_id" ]]; then
+            already="true"
+            break
+        fi
+        idx=$((idx + 1))
+    done
+    if [[ "$already" != "true" && -n "$repo_id" ]]; then
+        ORCH_FAILED_REPOS+=("$repo_id")
+    fi
+
+    ORCH_EXIT_CODES+=("$exit_code")
+    log_debug "Recorded orchestration failure for $repo_id: reason=$reason exit=$exit_code"
+    review_save_orchestration_checkpoint || true
+}
+
+review_save_orchestration_checkpoint() {
+    declare -f checkpoint_review_state &>/dev/null || return 0
+
+    local -A seen_done=()
+    local -A seen_pend=()
+    local completed_list="" pending_list="" repo="" idx=0 count=0
+
+    # Preserve already-completed repos from prior resumed run
+    if [[ -n "${REVIEW_RESUME_COMPLETED_REPOS:-}" ]]; then
+        local -a prev_done=()
+        IFS=" " run_with_input "$REVIEW_RESUME_COMPLETED_REPOS" read -ra prev_done
+        idx=0
+        count=${#prev_done[@]}
+        while (( idx < count )); do
+            repo="${prev_done[$idx]}"
+            if [[ -n "$repo" && -z "${seen_done[$repo]:-}" ]]; then
+                seen_done["$repo"]=1
+                completed_list+="${repo} "
+            fi
+            idx=$((idx + 1))
+        done
+    fi
+
+    idx=0
+    count=${#ORCH_COMPLETED_REPOS[@]}
+    while (( idx < count )); do
+        repo="${ORCH_COMPLETED_REPOS[$idx]}"
+        if [[ -n "$repo" && -z "${seen_done[$repo]:-}" ]]; then
+            seen_done["$repo"]=1
+            completed_list+="${repo} "
+        fi
+        idx=$((idx + 1))
+    done
+
+    # Failed, active, deferred, and unstarted repos stay pending for --resume
+    idx=0
+    count=${#ORCH_FAILED_REPOS[@]}
+    while (( idx < count )); do
+        repo="${ORCH_FAILED_REPOS[$idx]}"
+        if [[ -n "$repo" && -z "${seen_done[$repo]:-}" && -z "${seen_pend[$repo]:-}" ]]; then
+            seen_pend["$repo"]=1
+            pending_list+="${repo} "
+        fi
+        idx=$((idx + 1))
+    done
+
+    local active_keys=""
+    if [[ ${#ORCH_ACTIVE_SESSIONS[@]} -gt 0 ]]; then
+        active_keys=$(printf "%s\n" "${!ORCH_ACTIVE_SESSIONS[@]}")
+        while IFS= read -r repo; do
+            if [[ -n "$repo" && -z "${seen_done[$repo]:-}" && -z "${seen_pend[$repo]:-}" ]]; then
+                seen_pend["$repo"]=1
+                pending_list+="${repo} "
+            fi
+        done < <(printf "%s\n" "$active_keys")
+    fi
+
+    idx=0
+    count=${#ORCH_PENDING_REPOS[@]}
+    while (( idx < count )); do
+        repo="${ORCH_PENDING_REPOS[$idx]}"
+        if [[ -n "$repo" && -z "${seen_done[$repo]:-}" && -z "${seen_pend[$repo]:-}" ]]; then
+            seen_pend["$repo"]=1
+            pending_list+="${repo} "
+        fi
+        idx=$((idx + 1))
+    done
+
+    idx=0
+    count=${#ORCH_DEFERRED_REPOS[@]}
+    while (( idx < count )); do
+        repo="${ORCH_DEFERRED_REPOS[$idx]}"
+        if [[ -n "$repo" && -z "${seen_done[$repo]:-}" && -z "${seen_pend[$repo]:-}" ]]; then
+            seen_pend["$repo"]=1
+            pending_list+="${repo} "
+        fi
+        idx=$((idx + 1))
+    done
+
+    completed_list="${completed_list%" "}"
+    pending_list="${pending_list%" "}"
+    checkpoint_review_state "$completed_list" "$pending_list"
+}
+
+review_orchestration_init() {
     local -a work_items=("$@")
 
-    # Initialize tracking
-    declare -A active_sessions=()  # repo_id -> session_id
-    declare -A session_states=()   # session_id -> confirmed_state
-    declare -A question_counted=()  # session_id -> 1 if question already counted
-    local -a pending_repos=()
-    local -a completed_repos=()
-    local poll_interval=2
+    ORCH_ACTIVE_SESSIONS=()
+    ORCH_SESSION_STATES=()
+    ORCH_QUESTION_COUNTED=()
+    ORCH_REPO_ITEMS=()
+    ORCH_PENDING_REPOS=()
+    ORCH_COMPLETED_REPOS=()
+    ORCH_FAILED_REPOS=()
+    ORCH_DEFERRED_REPOS=()
+    ORCH_EXIT_CODES=()
+    ORCH_BUDGET_STOPPED="false"
+    ORCH_ITEMS_COMPLETED=0
+    ORCH_INITIALIZED="false"
+    ORCH_LOCK_FILE=""
+
+    local nl=""
+    printf -v nl "%b" "\\n"
 
     # Extract unique repos from work items and group items per repo
-    declare -A seen_repos=()
-    declare -A repo_items=()
-    local item repo_id
-    for item in "${work_items[@]}"; do
-        IFS='|' read -r repo_id _ <<< "$item"
+    local -A seen_repos=()
+    local item="" repo_id="" idx=0 n_items=${#work_items[@]}
+    while (( idx < n_items )); do
+        item="${work_items[$idx]}"
+        repo_id=""
+        IFS="|" run_with_input "$item" read -r repo_id _
         if [[ -n "$repo_id" && -z "${seen_repos[$repo_id]:-}" ]]; then
             seen_repos["$repo_id"]=1
-            pending_repos+=("$repo_id")
+            ORCH_PENDING_REPOS+=("$repo_id")
         fi
         if [[ -n "$repo_id" ]]; then
-            if [[ -n "${repo_items[$repo_id]:-}" ]]; then
-                repo_items["$repo_id"]+=$'\n'"$item"
+            if [[ -n "${ORCH_REPO_ITEMS[$repo_id]:-}" ]]; then
+                ORCH_REPO_ITEMS["$repo_id"]+="${nl}${item}"
             else
-                repo_items["$repo_id"]="$item"
+                ORCH_REPO_ITEMS["$repo_id"]="$item"
             fi
         fi
+        idx=$((idx + 1))
     done
+
+    ORCH_TOTAL_REPOS="${#ORCH_PENDING_REPOS[@]}"
 
     # Initialize cost budget
     COST_BUDGET_START_TIME=$(date +%s)
@@ -12950,11 +17186,15 @@ run_review_orchestration() {
 
     # Initialize review state
     init_review_state
-    for repo_id in "${pending_repos[@]}"; do
+    idx=0
+    local n_pending=${#ORCH_PENDING_REPOS[@]}
+    while (( idx < n_pending )); do
+        repo_id="${ORCH_PENDING_REPOS[$idx]}"
         update_review_state ".repos[\"$repo_id\"] = {\"status\": \"pending\", \"started_at\": null}"
+        idx=$((idx + 1))
     done
 
-    log_info "Starting orchestration for ${#pending_repos[@]} repos (driver: ${REVIEW_DRIVER:-local}, parallel: ${REVIEW_PARALLEL:-1})"
+    log_info "Starting orchestration for ${#ORCH_PENDING_REPOS[@]} repos (driver: ${REVIEW_DRIVER:-local}, parallel: ${REVIEW_PARALLEL:-1})"
 
     # Load driver
     load_review_driver "${REVIEW_DRIVER:-local}" || return 3
@@ -12967,102 +17207,151 @@ run_review_orchestration() {
         return 1
     fi
 
-    # Main orchestration loop
-    local lock_file="${RU_STATE_DIR:-/tmp}/review-${REVIEW_RUN_ID:-$$}.lock"
-    touch "$lock_file"
+    ORCH_LOCK_FILE="${RU_STATE_DIR:-/tmp}/review-${REVIEW_RUN_ID:-$$}.lock"
+    touch "$ORCH_LOCK_FILE"
+    ORCH_INITIALIZED="true"
+    review_save_orchestration_checkpoint || true
+    return 0
+}
 
-    while [[ ${#pending_repos[@]} -gt 0 || ${#active_sessions[@]} -gt 0 ]]; do
-        # Refresh governor state to honor rate limits before starting sessions.
-        if declare -f governor_update &>/dev/null; then
-            governor_update
+review_orchestration_is_done() {
+    [[ ${#ORCH_PENDING_REPOS[@]} -eq 0 && ${#ORCH_ACTIVE_SESSIONS[@]} -eq 0 ]]
+}
+
+review_orchestration_tick() {
+    [[ "$ORCH_INITIALIZED" == "true" ]] || return 0
+
+    # Refresh governor state to honor rate limits before starting sessions.
+    if declare -f governor_update &>/dev/null; then
+        governor_update
+    fi
+
+    # Check cost budget only when unstarted repos remain
+    if [[ ${#ORCH_PENDING_REPOS[@]} -gt 0 ]] && ! check_cost_budget; then
+        log_warn "Cost budget exceeded, deferring ${#ORCH_PENDING_REPOS[@]} remaining repo(s)"
+        ORCH_DEFERRED_REPOS+=("${ORCH_PENDING_REPOS[@]}")
+        ORCH_PENDING_REPOS=()
+        if [[ "$ORCH_BUDGET_STOPPED" != "true" ]]; then
+            ORCH_BUDGET_STOPPED="true"
+            ORCH_EXIT_CODES+=(5)
+        fi
+        review_save_orchestration_checkpoint || true
+    fi
+
+    # Pre-fetch next repos while we have active sessions
+    if [[ ${#ORCH_ACTIVE_SESSIONS[@]} -gt 0 && ${#ORCH_PENDING_REPOS[@]} -gt 0 ]]; then
+        prefetch_next_repos 0 "${ORCH_PENDING_REPOS[@]}"
+    fi
+
+    # Start new sessions if capacity and pause state allow
+    while can_start_new_session "${#ORCH_ACTIVE_SESSIONS[@]}" && [[ ${#ORCH_PENDING_REPOS[@]} -gt 0 ]]; do
+        if start_next_queued_session ORCH_ACTIVE_SESSIONS ORCH_PENDING_REPOS ORCH_REPO_ITEMS; then
+            increment_repos_processed
+        else
+            break
+        fi
+    done
+
+    # Monitor active sessions (snapshot keys so unsets never mutate iteration)
+    local active_keys="" repo_id=""
+    if [[ ${#ORCH_ACTIVE_SESSIONS[@]} -gt 0 ]]; then
+        active_keys=$(printf "%s\n" "${!ORCH_ACTIVE_SESSIONS[@]}")
+    fi
+
+    while IFS= read -r repo_id; do
+        [[ -z "$repo_id" ]] && continue
+        local session_id="${ORCH_ACTIVE_SESSIONS[$repo_id]:-}"
+        [[ -z "$session_id" ]] && continue
+
+        local raw_state confirmed_state="" prev_state
+        raw_state=$(detect_session_state_raw "$session_id" 2>/dev/null || echo "generating")
+        prev_state="${ORCH_SESSION_STATES[$session_id]:-generating}"
+        apply_state_hysteresis "$session_id" "$raw_state" "$prev_state" confirmed_state
+        ORCH_SESSION_STATES["$session_id"]="$confirmed_state"
+
+        # Clear question counter when leaving waiting state (allows counting new questions)
+        if [[ "$prev_state" == "waiting" && "$confirmed_state" != "waiting" ]]; then
+            unset "ORCH_QUESTION_COUNTED[$session_id]"
         fi
 
-        # Check cost budget before starting new sessions
-        if ! check_cost_budget; then
-            log_warn "Cost budget exceeded, stopping new sessions"
-            pending_repos=()  # Don't start any more
-        fi
+        log_debug "Session $session_id: state=$confirmed_state"
 
-        # Pre-fetch next repos while we have active sessions
-        # Note: Always pass 0 as index since pending_repos shrinks (first element removed)
-        # as repos are started, so we always want to prefetch from the front of the queue
-        if [[ ${#active_sessions[@]} -gt 0 && ${#pending_repos[@]} -gt 0 ]]; then
-            prefetch_next_repos 0 "${pending_repos[@]}"
-        fi
+        case "$confirmed_state" in
+            waiting)
+                local pipe_log wait_info reason recent_output="" wait_rc=0
+                pipe_log=$(get_session_log_path "$session_id" 2>/dev/null || true)
+                if [[ -n "$pipe_log" && -f "$pipe_log" ]]; then
+                    recent_output=$(tail -c 2000 "$pipe_log" 2>/dev/null || true)
+                fi
+                wait_info=$(detect_wait_reason "$session_id" "$recent_output" "$recent_output")
+                reason=$(echo "$wait_info" | jq -r ".reason // \"unknown\"" 2>/dev/null || echo "unknown")
+                [[ -z "$reason" ]] && reason="unknown"
 
-        # Start new sessions if capacity allows
-        while can_start_new_session "${#active_sessions[@]}" && [[ ${#pending_repos[@]} -gt 0 ]]; do
-            if start_next_queued_session active_sessions pending_repos repo_items; then
-                increment_repos_processed
-            else
-                break
-            fi
-        done
-
-        # Monitor active sessions
-        for repo_id in "${!active_sessions[@]}"; do
-            local session_id="${active_sessions[$repo_id]}"
-            local raw_state confirmed_state prev_state
-
-            raw_state=$(detect_session_state_raw "$session_id" 2>/dev/null || echo "generating")
-            prev_state="${session_states[$session_id]:-generating}"
-            confirmed_state=$(apply_state_hysteresis "$session_id" "$raw_state" "$prev_state")
-            session_states["$session_id"]="$confirmed_state"
-
-            # Clear question counter when leaving waiting state (allows counting new questions)
-            if [[ "$prev_state" == "waiting" && "$confirmed_state" != "waiting" ]]; then
-                unset "question_counted[$session_id]"
-            fi
-
-            log_debug "Session $session_id: state=$confirmed_state"
-
-            case "$confirmed_state" in
-                waiting)
-                    # Get session output for wait reason detection
-                    local pipe_log wait_info reason recent_output=""
-                    pipe_log=$(get_session_log_path "$session_id" 2>/dev/null || true)
-                    if [[ -n "$pipe_log" && -f "$pipe_log" ]]; then
-                        recent_output=$(tail -c 2000 "$pipe_log" 2>/dev/null || true)
+                if [[ "$reason" == "ask_user_question" || "$reason" == "agent_question_text" ]]; then
+                    if [[ -z "${ORCH_QUESTION_COUNTED[$session_id]:-}" ]]; then
+                        increment_questions_asked
+                        ORCH_QUESTION_COUNTED["$session_id"]=1
                     fi
-                    wait_info=$(detect_wait_reason "$session_id" "" "$recent_output")
-                    reason=$(echo "$wait_info" | jq -r '.reason // "unknown"' 2>/dev/null)
-                    [[ -z "$reason" ]] && reason="unknown"
-                    if [[ "$reason" == "ask_user_question" || "$reason" == "agent_question_text" ]]; then
-                        # Only count question once (not every poll cycle)
-                        if [[ -z "${question_counted[$session_id]:-}" ]]; then
-                            increment_questions_asked
-                            question_counted["$session_id"]=1
-                        fi
-                        if ! check_cost_budget; then
-                            log_warn "Question budget reached, auto-skipping"
-                            driver_send_to_session "$session_id" "Skip this question and continue" 2>/dev/null || true
-                        else
-                            handle_waiting_session "$session_id"
-                        fi
+                    if ! check_cost_budget; then
+                        log_warn "Question budget reached, auto-skipping"
+                        driver_send_to_session "$session_id" "Skip this question and continue" 2>/dev/null || true
                     else
-                        handle_waiting_session "$session_id"
+                        handle_waiting_session "$session_id" "$repo_id" || wait_rc=$?
                     fi
-                    ;;
-                complete)
-                    completed_repos+=("$repo_id")
-                    unset "active_sessions[$repo_id]"
-                    update_review_state ".repos[\"$repo_id\"].status = \"completed\""
-                    handle_session_complete "$session_id"
-                    log_info "Session completed for $repo_id"
-                    ;;
-                error)
-                    governor_record_error "session_error" "$session_id" 2>/dev/null || true
-                    handle_session_error "$session_id"
-                    unset "active_sessions[$repo_id]"
-                    update_review_state ".repos[\"$repo_id\"].status = \"error\""
-                    ;;
-                stalled)
-                    handle_stalled_session "$session_id"
-                    ;;
-            esac
-        done
+                else
+                    handle_waiting_session "$session_id" "$repo_id" || wait_rc=$?
+                fi
 
-        # Process question queue (TUI) if we have pending questions
+                if [[ "$wait_rc" -ne 0 ]]; then
+                    log_error "Session $session_id cannot proceed in non-interactive mode (exit $wait_rc)"
+                    driver_stop_session "$session_id" 2>/dev/null || true
+                    unset "ORCH_ACTIVE_SESSIONS[$repo_id]"
+                    update_review_state ".repos[\"$repo_id\"].status = \"error\""
+                    record_session_outcome "$session_id" "non_interactive_blocked" "0" "0" "$repo_id" 2>/dev/null || true
+                    review_orchestration_record_failure "$repo_id" "non_interactive_blocked" "$wait_rc"
+                fi
+                ;;
+            complete)
+                unset "ORCH_ACTIVE_SESSIONS[$repo_id]"
+                if handle_session_complete "$session_id" "$repo_id"; then
+                    ORCH_COMPLETED_REPOS+=("$repo_id")
+                    update_review_state ".repos[\"$repo_id\"].status = \"completed\""
+                    local repo_item_lines=0
+                    if [[ -n "${ORCH_REPO_ITEMS[$repo_id]:-}" ]]; then
+                        repo_item_lines=$(printf "%s\n" "${ORCH_REPO_ITEMS[$repo_id]}" | wc -l | tr -d " ")
+                        [[ "$repo_item_lines" =~ ^[0-9]+$ ]] || repo_item_lines=0
+                        ORCH_ITEMS_COMPLETED=$((ORCH_ITEMS_COMPLETED + repo_item_lines))
+                    fi
+                    review_save_orchestration_checkpoint || true
+                    log_info "Session completed for $repo_id"
+                else
+                    local fail_outcome="${HANDLE_SESSION_LAST_OUTCOME:-invalid_plan}"
+                    log_error "Session for $repo_id finished without valid review artifact ($fail_outcome)"
+                    update_review_state ".repos[\"$repo_id\"].status = \"error\""
+                    review_orchestration_record_failure "$repo_id" "$fail_outcome" 1
+                fi
+                ;;
+            error)
+                governor_record_error "session_error" "$session_id" 2>/dev/null || true
+                handle_session_error "$session_id"
+                unset "ORCH_ACTIVE_SESSIONS[$repo_id]"
+                update_review_state ".repos[\"$repo_id\"].status = \"error\""
+                review_orchestration_record_failure "$repo_id" "session_error" 1
+                ;;
+            stalled)
+                if ! handle_stalled_session "$session_id"; then
+                    log_error "Session for $repo_id stopped after persistent stall"
+                    unset "ORCH_ACTIVE_SESSIONS[$repo_id]"
+                    update_review_state ".repos[\"$repo_id\"].status = \"error\""
+                    record_session_outcome "$session_id" "stalled" "0" "0" "$repo_id" 2>/dev/null || true
+                    review_orchestration_record_failure "$repo_id" "stalled" 1
+                fi
+                ;;
+        esac
+    done < <(printf "%s\n" "$active_keys")
+
+    # Process question queue in non-dashboard interactive mode if pending questions exist
+    if [[ "${REVIEW_DASHBOARD:-false}" != "true" && "${REVIEW_NON_INTERACTIVE:-false}" != "true" ]]; then
         if declare -f has_pending_questions &>/dev/null && has_pending_questions 2>/dev/null; then
             if declare -f render_question_tui &>/dev/null; then
                 render_question_tui
@@ -13071,17 +17360,93 @@ run_review_orchestration() {
                 fi
             fi
         fi
-
-        sleep "$poll_interval"
-    done
-
-    rm -f "$lock_file"
-    log_success "Orchestration complete: ${#completed_repos[@]} repos processed"
-
-    # Update digest caches from completed worktrees
-    update_repo_digests_from_worktrees || true
+    fi
 
     return 0
+}
+
+review_orchestration_finalize() {
+    local forced_exit="${1:-0}"
+
+    if [[ -n "$ORCH_LOCK_FILE" ]]; then
+        rm -f "$ORCH_LOCK_FILE"
+        ORCH_LOCK_FILE=""
+    fi
+
+    # Stop any still-running sessions if exiting early (e.g., dashboard quit / interrupt)
+    if [[ ${#ORCH_ACTIVE_SESSIONS[@]} -gt 0 ]]; then
+        local active_keys="" repo_id=""
+        active_keys=$(printf "%s\n" "${!ORCH_ACTIVE_SESSIONS[@]}")
+        while IFS= read -r repo_id; do
+            [[ -z "$repo_id" ]] && continue
+            local sid="${ORCH_ACTIVE_SESSIONS[$repo_id]:-}"
+            [[ -n "$sid" ]] && driver_stop_session "$sid" 2>/dev/null || true
+        done < <(printf "%s\n" "$active_keys")
+    fi
+
+    # Update digest caches ONLY for legitimately completed repos
+    if [[ ${#ORCH_COMPLETED_REPOS[@]} -gt 0 ]]; then
+        update_repo_digests_from_worktrees "${ORCH_COMPLETED_REPOS[@]}" || true
+    fi
+
+    # Record review run telemetry
+    if declare -f record_review_run &>/dev/null; then
+        record_review_run "${#ORCH_COMPLETED_REPOS[@]}" "$ORCH_ITEMS_COMPLETED" "${COST_BUDGET_QUESTIONS_ASKED:-0}" || true
+    fi
+
+    if [[ "$forced_exit" =~ ^[0-9]+$ && "$forced_exit" -ne 0 ]]; then
+        ORCH_EXIT_CODES+=("$forced_exit")
+    elif [[ ${#ORCH_FAILED_REPOS[@]} -gt 0 && ${#ORCH_EXIT_CODES[@]} -eq 0 ]]; then
+        ORCH_EXIT_CODES+=(1)
+    elif [[ ${#ORCH_PENDING_REPOS[@]} -gt 0 || ${#ORCH_ACTIVE_SESSIONS[@]} -gt 0 || ${#ORCH_DEFERRED_REPOS[@]} -gt 0 ]]; then
+        ORCH_EXIT_CODES+=(5)
+    fi
+
+    local final_code=0
+    if [[ ${#ORCH_EXIT_CODES[@]} -gt 0 ]]; then
+        if declare -f aggregate_review_exit_codes &>/dev/null; then
+            final_code=$(aggregate_review_exit_codes "${ORCH_EXIT_CODES[@]}")
+        else
+            final_code="${ORCH_EXIT_CODES[0]}"
+        fi
+    fi
+
+    local n_done=${#ORCH_COMPLETED_REPOS[@]}
+    local n_fail=${#ORCH_FAILED_REPOS[@]}
+    local n_pend=${#ORCH_PENDING_REPOS[@]}
+    local n_def=${#ORCH_DEFERRED_REPOS[@]}
+    local n_act=${#ORCH_ACTIVE_SESSIONS[@]}
+    local n_rem=$((n_pend + n_def + n_act))
+
+    if [[ "$final_code" -ne 0 ]]; then
+        review_save_orchestration_checkpoint || true
+        log_warn "Orchestration finished with exit code $final_code ($n_done completed, $n_fail failed, $n_rem pending)"
+    else
+        log_success "Orchestration complete: $n_done repos processed"
+    fi
+
+    ORCH_INITIALIZED="false"
+    return "$final_code"
+}
+
+run_review_orchestration() {
+    local -a work_items=("$@")
+    local poll_interval="${RU_REVIEW_POLL_INTERVAL:-2}"
+
+    local init_rc=0
+    review_orchestration_init "${work_items[@]}" || init_rc=$?
+    if [[ "$init_rc" -ne 0 ]]; then
+        return "$init_rc"
+    fi
+
+    while ! review_orchestration_is_done; do
+        review_orchestration_tick
+        if ! review_orchestration_is_done; then
+            sleep "$poll_interval"
+        fi
+    done
+
+    review_orchestration_finalize 0
 }
 
 #------------------------------------------------------------------------------
@@ -13547,13 +17912,13 @@ ntm_wait_completion() {
     # confirmation is prompt_returned.
     output=$(nhm --robot-ack="$session" --timeout="${timeout}s" 2>&1)
     exit_code=$?
-    if [[ $exit_code -eq 0 ]] && ! jq -e '(.confirmations // []) as $c
-            | ($c | length) > 0 and all($c[]; .ack_type == "prompt_returned")' <<<"$output" >/dev/null 2>&1; then
+    if [[ $exit_code -eq 0 ]] && ! run_with_input "$output" jq -e '(.confirmations // []) as $c
+            | ($c | length) > 0 and all($c[]; .ack_type == "prompt_returned")' >/dev/null 2>&1; then
         exit_code=1
     elif [[ $exit_code -ne 0 ]]; then
-        if [[ "$(jq -r '.timed_out // false' <<<"$output" 2>/dev/null)" == "true" ]]; then
+        if [[ "$(run_with_input "$output" jq -r '.timed_out // false' 2>/dev/null)" == "true" ]]; then
             exit_code=1
-        elif [[ "$(jq -r '(.failed // []) | length' <<<"$output" 2>/dev/null)" =~ ^[1-9] ]]; then
+        elif [[ "$(run_with_input "$output" jq -r '(.failed // []) | length' 2>/dev/null)" =~ ^[1-9] ]]; then
             exit_code=3
         else
             exit_code=2
@@ -13579,9 +17944,9 @@ ntm_wait_completion() {
 ntm_kill_session() {
     local session="${1:-}"
     [[ -z "$session" ]] && return 0
-    # -f flag prevents confirmation prompt. Fork (arosl): ru's agents work
-    # no beads (FORK.md).
-    nhm kill "$session" -f --no-beads >/dev/null 2>&1 || true
+    # -f flag prevents confirmation prompt. ntm reports "Killed session ..."
+    # on stdout, which would corrupt agent-sweep's --json result.
+    nhm kill "$session" -f >/dev/null 2>&1 || true
     return 0
 }
 
@@ -13629,7 +17994,7 @@ release_agent_sweep_instance_lock() {
 
     if [[ -n "$lock_base" ]] && _is_path_under_base "$lock_dir" "$lock_base"; then
         rm -f "$lock_dir/pid" 2>/dev/null || true
-        rmdir "$lock_dir" 2>/dev/null || true
+        dir_lock_release "$lock_dir"
     else
         log_warn "Refusing to release unsafe agent-sweep lock dir: $lock_dir"
     fi
@@ -13744,14 +18109,13 @@ ntm_driver_start_session() {
     local log_file="$ru_dir/session.log"
 
     # Initialize state file
-    cat > "$state_file" <<EOF
-{
-  "session_id": "$session_name",
+    printf '{
+  "session_id": "%s",
   "state": "starting",
   "driver": "ntm",
-  "started_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  "started_at": "%s"
 }
-EOF
+' "$session_name" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$state_file"
 
     # Use robot-spawn to create the session. Fork (arosl): nhm's ntm-typed
     # --robot-spawn waits for the agent; the prompt follows as one send.
@@ -13771,17 +18135,16 @@ EOF
     pane_id=$(echo "$spawn_result" | jq -r '.agents[0].pane // empty' 2>/dev/null)
 
     # Update state to running
-    cat > "$state_file" <<EOF
-{
-  "session_id": "$session_name",
-  "pane_id": "${pane_id:-unknown}",
+    printf '{
+  "session_id": "%s",
+  "pane_id": "%s",
   "state": "generating",
   "driver": "ntm",
-  "worktree": "$wt_path",
-  "log_file": "$log_file",
-  "started_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  "worktree": "%s",
+  "log_file": "%s",
+  "started_at": "%s"
 }
-EOF
+' "$session_name" "${pane_id:-unknown}" "$wt_path" "$log_file" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$state_file"
 
     cat "$state_file"
     return 0
@@ -13828,14 +18191,13 @@ ntm_driver_get_session_state() {
     local session_id="$1"
 
     if ! nhm_session_exists "$session_id"; then
-        cat <<EOF
-{
-  "session_id": "$session_id",
+        printf '{
+  "session_id": "%s",
   "state": "dead",
   "driver": "ntm",
   "reason": "session not found"
 }
-EOF
+' "$session_id"
         return 0
     fi
 
@@ -13850,27 +18212,25 @@ EOF
         confidence=$(echo "$activity_json" | jq -r '.confidence // 0')
         unified_state=$(ntm_map_state "$ntm_state")
 
-        cat <<EOF
-{
-  "session_id": "$session_id",
-  "pane_id": "$pane_id",
-  "state": "$unified_state",
+        printf '{
+  "session_id": "%s",
+  "pane_id": "%s",
+  "state": "%s",
   "driver": "ntm",
-  "ntm_state": "$ntm_state",
-  "velocity": $velocity,
-  "confidence": $confidence
+  "ntm_state": "%s",
+  "velocity": %s,
+  "confidence": %s
 }
-EOF
+' "$session_id" "$pane_id" "$unified_state" "$ntm_state" "$velocity" "$confidence"
     else
-        cat <<EOF
-{
-  "session_id": "$session_id",
-  "pane_id": "$pane_id",
+        printf '{
+  "session_id": "%s",
+  "pane_id": "%s",
   "state": "unknown",
   "driver": "ntm",
   "reason": "ntm activity query failed"
 }
-EOF
+' "$session_id" "$pane_id"
     fi
     return 0
 }
@@ -13879,8 +18239,7 @@ EOF
 ntm_driver_stop_session() {
     local session_id="$1"
     if nhm_session_exists "$session_id"; then
-        # Fork (arosl): ru's agents work no beads (FORK.md).
-        nhm kill "$session_id" -f --no-beads >/dev/null 2>&1
+        nhm kill "$session_id" -f >/dev/null 2>&1
         return $?
     fi
     return 0
@@ -13969,8 +18328,7 @@ _enable_ntm_driver() {
     driver_session_alive() { ntm_driver_session_alive "$@"; }
 
     driver_capabilities() {
-        cat <<EOF
-{
+        printf '{
   "name": "ntm",
   "parallel_sessions": true,
   "activity_detection": true,
@@ -13979,7 +18337,7 @@ _enable_ntm_driver() {
   "velocity_based": true,
   "max_concurrent": 8
 }
-EOF
+'
     }
 }
 
@@ -14018,8 +18376,7 @@ _enable_local_driver() {
 
     # Update capabilities for local driver
     driver_capabilities() {
-        cat <<EOF
-{
+        printf '{
   "name": "local",
   "parallel_sessions": true,
   "activity_detection": false,
@@ -14027,7 +18384,7 @@ _enable_local_driver() {
   "question_routing": true,
   "max_concurrent": 4
 }
-EOF
+'
     }
 }
 
@@ -14149,7 +18506,12 @@ check_model_rate_limit() {
     for log_file in "${log_files[@]}"; do
         if [[ -f "$log_file" ]]; then
             local mtime
-            mtime=$(stat -c %Y "$log_file" 2>/dev/null || stat -f %m "$log_file" 2>/dev/null || echo 0)
+            if declare -f get_file_mtime_epoch &>/dev/null; then
+                mtime=$(get_file_mtime_epoch "$log_file")
+            else
+                mtime=$(stat -c %Y "$log_file" 2>/dev/null || stat -f %m "$log_file" 2>/dev/null || echo 0)
+            fi
+            [[ "$mtime" =~ ^[0-9]+$ ]] || mtime=0
             if [[ "$mtime" -gt "$five_min_ago" ]]; then
                 if grep -qiE 'rate[ .]limit|429|overloaded' "$log_file" 2>/dev/null; then
                     ((recent_429s++))
@@ -14241,8 +18603,61 @@ adjust_parallelism() {
 # Check if we can start a new session based on governor state
 # Args: current_active_count (number of currently active sessions)
 # Returns: 0 if allowed, 1 if not
+declare -g REVIEW_SCHEDULER_PAUSED="false"
+
+get_review_pause_file() {
+    echo "${RU_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/ru}/review/review.paused"
+}
+
+review_scheduler_is_paused() {
+    if [[ "${REVIEW_SCHEDULER_PAUSED:-false}" == "true" ]]; then
+        return 0
+    fi
+    if [[ "$(declare -p DASHBOARD_STATE 2>/dev/null || true)" == "declare -A"* ]] && \
+       [[ "${DASHBOARD_STATE[paused]:-false}" == "true" ]]; then
+        return 0
+    fi
+    local pause_file
+    pause_file=$(get_review_pause_file)
+    [[ -f "$pause_file" ]]
+}
+
+review_scheduler_pause() {
+    REVIEW_SCHEDULER_PAUSED="true"
+    DASHBOARD_STATE[paused]="true"
+    local pause_file
+    pause_file=$(get_review_pause_file)
+    ensure_dir "$(dirname "$pause_file")"
+    touch "$pause_file" 2>/dev/null || true
+    DASHBOARD_STATE[last_status_message]="Paused: new session admission suspended"
+    log_info "Review scheduler paused"
+}
+
+review_scheduler_resume() {
+    REVIEW_SCHEDULER_PAUSED="false"
+    DASHBOARD_STATE[paused]="false"
+    local pause_file
+    pause_file=$(get_review_pause_file)
+    rm -f "$pause_file"
+    DASHBOARD_STATE[last_status_message]="Resumed: session admission active"
+    log_info "Review scheduler resumed"
+}
+
 can_start_new_session() {
     local active_count="${1:-0}"
+
+    # Explicit pause state = no new sessions admitted until resumed
+    local pause_file="${RU_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/ru}/review/review.paused"
+    local dash_paused="false"
+    if [[ "$(declare -p DASHBOARD_STATE 2>/dev/null || true)" == "declare -A"* ]]; then
+        dash_paused="${DASHBOARD_STATE[paused]:-false}"
+    fi
+    if [[ "${REVIEW_SCHEDULER_PAUSED:-false}" == "true" ]] || \
+       [[ "$dash_paused" == "true" ]] || \
+       [[ -f "$pause_file" ]]; then
+        log_verbose "Cannot start session: review scheduler paused"
+        return 1
+    fi
 
     # Circuit breaker open = no new sessions
     if [[ "${GOVERNOR_STATE[circuit_breaker_open]}" == "true" ]]; then
@@ -14271,18 +18686,17 @@ can_start_new_session() {
 
 # Get governor status as JSON for TUI display
 get_governor_status() {
-    cat <<EOF
-{
-  "github_remaining": ${GOVERNOR_STATE[github_remaining]},
-  "github_reset": ${GOVERNOR_STATE[github_reset]},
-  "model_in_backoff": ${GOVERNOR_STATE[model_in_backoff]},
-  "model_backoff_until": ${GOVERNOR_STATE[model_backoff_until]},
-  "effective_parallelism": ${GOVERNOR_STATE[effective_parallelism]},
-  "target_parallelism": ${GOVERNOR_STATE[target_parallelism]},
-  "circuit_breaker_open": ${GOVERNOR_STATE[circuit_breaker_open]},
-  "error_count": ${GOVERNOR_STATE[error_count_window]}
+    printf '{
+  "github_remaining": %s,
+  "github_reset": %s,
+  "model_in_backoff": %s,
+  "model_backoff_until": %s,
+  "effective_parallelism": %s,
+  "target_parallelism": %s,
+  "circuit_breaker_open": %s,
+  "error_count": %s
 }
-EOF
+' "${GOVERNOR_STATE[github_remaining]}" "${GOVERNOR_STATE[github_reset]}" "${GOVERNOR_STATE[model_in_backoff]}" "${GOVERNOR_STATE[model_backoff_until]}" "${GOVERNOR_STATE[effective_parallelism]}" "${GOVERNOR_STATE[target_parallelism]}" "${GOVERNOR_STATE[circuit_breaker_open]}" "${GOVERNOR_STATE[error_count_window]}"
 }
 
 # Background loop that continuously monitors and adjusts rate limits
@@ -14380,7 +18794,10 @@ declare -gA DASHBOARD_STATE=(
     [refresh_needed]="true"
     [last_refresh]=0
     [running]="true"
+    [last_status_message]=""
+    [last_exit_code]=0
 )
+declare -g DASHBOARD_TICK_CALLBACK=""
 
 # Dashboard color definitions
 # shellcheck disable=SC2034  # Some colors reserved for future use
@@ -14467,6 +18884,79 @@ write_questions_queue() {
         log_warn "Failed to write questions queue"
         return 1
     fi
+}
+
+queue_question() {
+    local session_id="$1"
+    local question_info="${2:-{}}"
+    local repo_id="${3:-}"
+
+    if ! command -v jq &>/dev/null; then
+        return 1
+    fi
+
+    if [[ -z "$repo_id" ]] && declare -f get_repo_for_session &>/dev/null; then
+        repo_id=$(get_repo_for_session "$session_id" 2>/dev/null || echo "")
+    fi
+
+    local info_json="{}"
+    if echo "$question_info" | jq empty >/dev/null 2>&1; then
+        info_json="$question_info"
+    else
+        info_json=$(jq -n --arg raw "$question_info" "{prompt:\$raw}")
+    fi
+
+    local now existing updated
+    now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    existing=$(load_questions_queue)
+
+    local jq_build_entry="
+        (.context // .) as \$ctx
+        | (\$ctx.questions[0] // .questions[0] // {}) as \$first
+        | (\$first.prompt // \$first.question // .prompt // .message // \"Session waiting for input\") as \$prompt_text
+        | (.id // \$ctx.tool_use_id // .tool_use_id // (\"q-\" + \$sid + \"-\" + ((\$prompt_text | length | tostring)))) as \$qid
+        | {
+            id: \$qid,
+            session_id: \$sid,
+            repo: (if \$repo != \"\" then \$repo else (.repo // \"unknown\") end),
+            priority: (.priority // \"normal\"),
+            status: \"pending\",
+            prompt: \$prompt_text,
+            context: \$ctx,
+            options: (\$first.options // .options // []),
+            questions: (if (.questions | type) == \"array\" and (.questions | length) > 0 then .questions
+                        elif (\$ctx.questions | type) == \"array\" and (\$ctx.questions | length) > 0 then \$ctx.questions
+                        else [{prompt:\$prompt_text, options:(\$first.options // .options // [])}] end),
+            created_at: \$now
+        }
+    "
+    local new_entry=""
+    new_entry=$(echo "$info_json" | jq -c --arg sid "$session_id" --arg repo "$repo_id" --arg now "$now" "$jq_build_entry" 2>/dev/null || echo "")
+    [[ -n "$new_entry" ]] || return 1
+
+    local jq_dedup="
+        (if type == \"array\" then . else .questions // [] end) as \$arr
+        | if any(\$arr[]; .id == \$entry.id or ((.status // \"pending\") == \"pending\" and .session_id == \$entry.session_id and (.prompt // \"\") == (\$entry.prompt // \"\"))) then
+            \$arr
+          else
+            \$arr + [\$entry]
+          end
+    "
+    updated=$(echo "$existing" | jq -c --argjson entry "$new_entry" "$jq_dedup" 2>/dev/null || echo "")
+    [[ -n "$updated" ]] || return 1
+
+    write_questions_queue "$updated"
+}
+
+has_pending_questions() {
+    if ! command -v jq &>/dev/null; then
+        return 1
+    fi
+    local existing filtered count
+    existing=$(load_questions_queue)
+    filtered=$(filter_questions_json "$existing")
+    count=$(echo "$filtered" | jq -r "length" 2>/dev/null || echo "0")
+    [[ "$count" =~ ^[0-9]+$ && "$count" -gt 0 ]]
 }
 
 update_question_in_queue() {
@@ -14589,11 +19079,36 @@ get_question_at_index() {
 
 date_add_days() {
     local days="$1"
-    if date --version 2>/dev/null | grep -q GNU; then
-        date -u -d "$days days" +%Y-%m-%dT%H:%M:%SZ
-    else
-        date -u -v+"${days}d" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u +%Y-%m-%dT%H:%M:%SZ
+    [[ "$days" =~ ^-?[0-9]+$ ]] || days=0
+
+    local out=""
+    local iso_re="^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+
+    # GNU coreutils and uutils date accept -d "<N> days"
+    if out=$(date -u -d "${days} days" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null) && [[ "$out" =~ $iso_re ]]; then
+        echo "$out"
+        return 0
     fi
+
+    # BSD / macOS date accepts -v+Nd / -v-Nd
+    local bsd_adj="+${days}d"
+    if [[ "$days" -lt 0 ]]; then
+        bsd_adj="${days}d"
+    fi
+    if out=$(date -u -v"${bsd_adj}" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null) && [[ "$out" =~ $iso_re ]]; then
+        echo "$out"
+        return 0
+    fi
+
+    # Portable fallback via python3
+    if command -v python3 &>/dev/null; then
+        if out=$(python3 -c "import datetime,sys; print((datetime.datetime.now(datetime.timezone.utc)+datetime.timedelta(days=int(sys.argv[1]))).strftime(\"%Y-%m-%dT%H:%M:%SZ\"))" "$days" 2>/dev/null) && [[ "$out" =~ $iso_re ]]; then
+            echo "$out"
+            return 0
+        fi
+    fi
+
+    date -u +%Y-%m-%dT%H:%M:%SZ
 }
 
 dashboard_prompt_line() {
@@ -14899,7 +19414,7 @@ show_patch_summary() {
         printf '  Changed files:\n'
         while IFS= read -r line; do
             printf '    %s\n' "$(truncate_string "$line" "$width")"
-        done <<< "$(echo "$diffstat" | head -n 6)"
+        done < <(printf '%s\n' "$(echo "$diffstat" | head -n 6)")
 
         if [[ -n "$shortstat" ]]; then
             printf '  Diff: %s\n' "$shortstat"
@@ -14938,7 +19453,7 @@ view_session_output() {
 
     local cols rows term_size max_lines
     term_size=$(get_terminal_size)
-    read -r cols rows <<< "$term_size"
+    run_with_input "$term_size" read -r cols rows
     max_lines=$((rows - 6))
     [[ $max_lines -lt 5 ]] && max_lines=5
 
@@ -14983,7 +19498,7 @@ open_drilldown() {
     while true; do
         local cols rows term_size width
         term_size=$(get_terminal_size)
-        read -r cols rows <<< "$term_size"
+        run_with_input "$term_size" read -r cols rows
         width=$((cols - 4))
         [[ $width -lt 20 ]] && width=20
 
@@ -15195,6 +19710,9 @@ render_header() {
 
     # Title and stats
     local title="ru review"
+    if [[ "${DASHBOARD_STATE[paused]:-false}" == "true" ]] || { declare -f review_scheduler_is_paused &>/dev/null && review_scheduler_is_paused; }; then
+        title="ru review [PAUSED]"
+    fi
     local stats
     stats=$(printf 'Progress: %d/%d  Runtime: %s' "$current" "$total" "$(format_duration "$runtime")")
     local padding=$((cols - ${#title} - ${#stats} - 4))
@@ -15290,7 +19808,7 @@ render_question_entry() {
                 letter=$(printf '%c' $((97 + opt_index)))  # a, b, c...
                 opt_line+="${letter}) ${opt}  "
                 ((opt_index++))
-            done <<< "$options"
+            done < <(printf '%s\n' "$options")
             printf '%s\n' "$(truncate_string "$opt_line" "$cols")"
         fi
     fi
@@ -15414,6 +19932,9 @@ render_summary_panel() {
     printf '  %sSUMMARY%s\n' "${DASH_BOLD}" "${DASH_RESET}"
     printf '  Completed: %s%d%s | Issues: %d | PRs: %d | Commits: %d\n' \
         "${DASH_GREEN}" "$completed_count" "${DASH_RESET}" "$issues" "$prs" "$commits"
+    if [[ -n "${DASHBOARD_STATE[last_status_message]:-}" ]]; then
+        printf '  Status: %s%s%s\n' "${DASH_CYAN}" "${DASHBOARD_STATE[last_status_message]}" "${DASH_RESET}"
+    fi
 }
 
 # Render footer with keyboard shortcuts
@@ -15425,7 +19946,7 @@ render_footer() {
     draw_hline "$cols"
     printf '\n'
 
-    local shortcuts="[1-9] Answer [Enter] Expand [d] Drill [s] Skip [S] Skip all [z] Snooze [t] Template [/] Search [h] Help [q] Quit"
+    local shortcuts="[1-9] Answer [a] Apply [b] Bulk [p] Pause [r] Resume [d] Drill [s] Skip [z] Snooze [h] Help [q] Quit"
     printf ' %s%s\n' "$shortcuts" "${DASH_RESET}"
 }
 
@@ -15440,7 +19961,7 @@ render_dashboard() {
 
     local cols rows term_size
     term_size=$(get_terminal_size)
-    read -r cols rows <<< "$term_size"
+    run_with_input "$term_size" read -r cols rows
 
     # Parse stats with fallbacks
     local completed_count issues prs commits progress_current progress_total
@@ -15538,34 +20059,369 @@ handle_dashboard_keypress() {
 # Read a keypress (handles escape sequences for arrow keys)
 read_keypress() {
     local timeout_seconds="${1:-}"
-    local key seq
+    local key="" seq="" read_rc=0
 
     if [[ -n "$timeout_seconds" ]]; then
-        IFS= read -rsn1 -t "$timeout_seconds" key 2>/dev/null || return 1
+        IFS= read -rsn1 -t "$timeout_seconds" key 2>/dev/null || read_rc=$?
     else
-        IFS= read -rsn1 key 2>/dev/null || return 1
+        IFS= read -rsn1 key 2>/dev/null || read_rc=$?
+    fi
+
+    if [[ "$read_rc" -ne 0 ]]; then
+        if [[ "$read_rc" -gt 128 ]]; then
+            return 1
+        fi
+        return 2
     fi
 
     # Check for escape sequence
-    if [[ "$key" == $'\x1b' ]]; then
+    local esc_char=""
+    printf -v esc_char "%b" "\\033"
+    if [[ "$key" == "$esc_char" ]]; then
         IFS= read -rsn2 -t 0.1 seq 2>/dev/null || true
         key+="$seq"
     fi
 
-    echo "$key"
+    printf "%s" "$key"
 }
 
 # Main dashboard event loop
 # Args: $1=run_id, $2=start_time
 # Global: Uses DASHBOARD_STATE, reads from question queue
+dashboard_resolve_run_id() {
+    local candidate="${1:-${REVIEW_RUN_ID:-}}"
+    local base="${RU_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/ru}/worktrees"
+
+    if [[ -n "$candidate" && -f "$base/$candidate/mapping.json" ]]; then
+        echo "$candidate"
+        return 0
+    fi
+
+    if declare -f resolve_review_apply_run_id &>/dev/null; then
+        local resolved=""
+        if resolved=$(resolve_review_apply_run_id 2>/dev/null) && [[ -n "$resolved" && -f "$base/$resolved/mapping.json" ]]; then
+            echo "$resolved"
+            return 0
+        fi
+    fi
+
+    return 1
+}
+
+dashboard_list_applicable_repos() {
+    local run_id="$1"
+    local base="${RU_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/ru}/worktrees"
+    local mapping_file="$base/$run_id/mapping.json"
+    [[ -f "$mapping_file" ]] || return 0
+    command -v jq &>/dev/null || return 0
+
+    local repo_id="" wt_path=""
+    while IFS= read -r repo_id; do
+        [[ -z "$repo_id" ]] && continue
+        wt_path=$(jq -r --arg repo "$repo_id" ".[\$repo].worktree_path // \"\"" "$mapping_file" 2>/dev/null || echo "")
+        if [[ -n "$wt_path" && -f "$wt_path/.ru/review-plan.json" ]]; then
+            printf "%s\n" "$repo_id"
+        fi
+    done < <(jq -r "keys[]" "$mapping_file" 2>/dev/null)
+}
+
+dashboard_is_safe_bulk_candidate() {
+    local repo_id="$1"
+    local wt_path="$2"
+    local plan_file="$3"
+
+    [[ -f "$plan_file" ]] || return 1
+    command -v jq &>/dev/null || return 1
+
+    local validation=""
+    validation=$(validate_review_plan "$plan_file" 2>/dev/null || true)
+    [[ "$validation" == "Valid" ]] || return 1
+
+    if declare -f validate_review_identity &>/dev/null; then
+        validate_review_identity "$repo_id" "$wt_path" "$plan_file" >/dev/null 2>&1 || return 1
+    fi
+
+    local jq_safe_filter="
+        all(.questions[]?; .answered == true)
+        and (any(.items[]?; (.risk_level // \"low\") == \"high\" or (.risk_level // \"low\") == \"critical\") | not)
+        and (any(.gh_actions[]?; .op == \"merge\" or .op == \"close\" or (.op == \"label\" and (.target | startswith(\"pr#\")))) | not)
+    "
+    jq -e "$jq_safe_filter" "$plan_file" >/dev/null 2>&1
+}
+
+dashboard_record_exit_code() {
+    local code="${1:-0}"
+    [[ "$code" =~ ^[0-9]+$ ]] || code=1
+    [[ "$code" -eq 0 ]] && return 0
+
+    local prev="${DASHBOARD_STATE[last_exit_code]:-0}"
+    if [[ "$prev" -eq 0 ]]; then
+        DASHBOARD_STATE[last_exit_code]="$code"
+    elif declare -f aggregate_review_exit_codes &>/dev/null; then
+        DASHBOARD_STATE[last_exit_code]=$(aggregate_review_exit_codes "$prev" "$code")
+    else
+        DASHBOARD_STATE[last_exit_code]="$code"
+    fi
+}
+
+dashboard_apply_selected() {
+    local run_id="$1"
+    local resolved_run_id=""
+    if ! resolved_run_id=$(dashboard_resolve_run_id "$run_id"); then
+        DASHBOARD_STATE[last_status_message]="Apply: no review run worktrees found"
+        DASHBOARD_STATE[refresh_needed]="true"
+        return 0
+    fi
+
+    local -a repos=()
+    local repo_line=""
+    while IFS= read -r repo_line; do
+        [[ -n "$repo_line" ]] && repos+=("$repo_line")
+    done < <(dashboard_list_applicable_repos "$resolved_run_id")
+
+    if [[ ${#repos[@]} -eq 0 ]]; then
+        DASHBOARD_STATE[last_status_message]="Apply: no completed review plans ready"
+        DASHBOARD_STATE[refresh_needed]="true"
+        return 0
+    fi
+
+    local target_repo=""
+    if [[ ${#repos[@]} -eq 1 ]]; then
+        target_repo="${repos[0]}"
+    else
+        target_repo=$(dashboard_prompt_choice "Select repository plan to apply" "${repos[@]}" "Cancel")
+        if [[ -z "$target_repo" || "$target_repo" == "Cancel" ]]; then
+            DASHBOARD_STATE[last_status_message]="Apply cancelled"
+            DASHBOARD_STATE[refresh_needed]="true"
+            return 0
+        fi
+    fi
+
+    local base="${RU_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/ru}/worktrees"
+    local mapping_file="$base/$resolved_run_id/mapping.json"
+    local wt_path=""
+    wt_path=$(jq -r --arg repo "$target_repo" ".[\$repo].worktree_path // \"\"" "$mapping_file" 2>/dev/null || echo "")
+    if [[ -z "$wt_path" || ! -d "$wt_path" ]]; then
+        DASHBOARD_STATE[last_status_message]="Apply failed: worktree missing for $target_repo"
+        dashboard_record_exit_code 4
+        DASHBOARD_STATE[refresh_needed]="true"
+        return 4
+    fi
+
+    # Leave alternate screen so real approval prompt and quality gate diagnostics are visible
+    exit_alt_screen
+    local saved_run_id="${REVIEW_RUN_ID:-}"
+    REVIEW_RUN_ID="$resolved_run_id"
+    local apply_rc=0
+    apply_review_plan_for_repo "$target_repo" "$wt_path" || apply_rc=$?
+    REVIEW_RUN_ID="${saved_run_id:-$resolved_run_id}"
+    enter_alt_screen
+
+    if [[ "$apply_rc" -eq 0 ]]; then
+        DASHBOARD_STATE[last_status_message]="Applied plan for $target_repo"
+        if declare -f update_review_state &>/dev/null; then
+            update_review_state ".repos[\"$target_repo\"].applied = true | .repos[\"$target_repo\"].apply_exit_code = 0" 2>/dev/null || true
+        fi
+    else
+        DASHBOARD_STATE[last_status_message]="Apply failed for $target_repo (exit $apply_rc)"
+        dashboard_record_exit_code "$apply_rc"
+        if declare -f update_review_state &>/dev/null; then
+            update_review_state ".repos[\"$target_repo\"].applied = false | .repos[\"$target_repo\"].apply_exit_code = $apply_rc" 2>/dev/null || true
+        fi
+    fi
+
+    DASHBOARD_STATE[refresh_needed]="true"
+    return "$apply_rc"
+}
+
+dashboard_bulk_apply_safe() {
+    local run_id="$1"
+    local resolved_run_id=""
+    if ! resolved_run_id=$(dashboard_resolve_run_id "$run_id"); then
+        DASHBOARD_STATE[last_status_message]="Bulk apply: no review run worktrees found"
+        DASHBOARD_STATE[refresh_needed]="true"
+        return 0
+    fi
+
+    local base="${RU_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/ru}/worktrees"
+    local mapping_file="$base/$resolved_run_id/mapping.json"
+    local saved_run_id="${REVIEW_RUN_ID:-}"
+    REVIEW_RUN_ID="$resolved_run_id"
+
+    local -a safe_repos=()
+    local repo_id="" wt_path=""
+    while IFS= read -r repo_id; do
+        [[ -z "$repo_id" ]] && continue
+        wt_path=$(jq -r --arg repo "$repo_id" ".[\$repo].worktree_path // \"\"" "$mapping_file" 2>/dev/null || echo "")
+        if [[ -n "$wt_path" ]] && dashboard_is_safe_bulk_candidate "$repo_id" "$wt_path" "$wt_path/.ru/review-plan.json"; then
+            safe_repos+=("$repo_id")
+        fi
+    done < <(dashboard_list_applicable_repos "$resolved_run_id")
+
+    if [[ ${#safe_repos[@]} -eq 0 ]]; then
+        REVIEW_RUN_ID="${saved_run_id:-$resolved_run_id}"
+        DASHBOARD_STATE[last_status_message]="Bulk apply: no safe candidates eligible"
+        DASHBOARD_STATE[refresh_needed]="true"
+        return 0
+    fi
+
+    local applied=0 failed=0 idx=0 n_safe=${#safe_repos[@]} overall_rc=0
+    exit_alt_screen
+    while (( idx < n_safe )); do
+        repo_id="${safe_repos[$idx]}"
+        wt_path=$(jq -r --arg repo "$repo_id" ".[\$repo].worktree_path // \"\"" "$mapping_file" 2>/dev/null || echo "")
+        local rc=0
+        apply_review_plan_for_repo "$repo_id" "$wt_path" || rc=$?
+        if [[ "$rc" -eq 0 ]]; then
+            applied=$((applied + 1))
+            if declare -f update_review_state &>/dev/null; then
+                update_review_state ".repos[\"$repo_id\"].applied = true | .repos[\"$repo_id\"].apply_exit_code = 0" 2>/dev/null || true
+            fi
+        else
+            failed=$((failed + 1))
+            dashboard_record_exit_code "$rc"
+            if [[ "$overall_rc" -eq 0 ]]; then
+                overall_rc="$rc"
+            elif declare -f aggregate_review_exit_codes &>/dev/null; then
+                overall_rc=$(aggregate_review_exit_codes "$overall_rc" "$rc")
+            fi
+            if declare -f update_review_state &>/dev/null; then
+                update_review_state ".repos[\"$repo_id\"].applied = false | .repos[\"$repo_id\"].apply_exit_code = $rc" 2>/dev/null || true
+            fi
+        fi
+        idx=$((idx + 1))
+    done
+    enter_alt_screen
+    REVIEW_RUN_ID="${saved_run_id:-$resolved_run_id}"
+
+    DASHBOARD_STATE[last_status_message]="Bulk apply safe: $applied applied, $failed failed"
+    DASHBOARD_STATE[refresh_needed]="true"
+    return "$overall_rc"
+}
+
+dashboard_refresh_state() {
+    local run_id="$1"
+    command -v jq &>/dev/null || return 0
+
+    if declare -f review_scheduler_is_paused &>/dev/null && review_scheduler_is_paused; then
+        DASHBOARD_STATE[paused]="true"
+    else
+        DASHBOARD_STATE[paused]="false"
+    fi
+
+    if declare -f load_questions_queue &>/dev/null; then
+        DASHBOARD_QUESTIONS=$(load_questions_queue)
+    fi
+
+    # Build active sessions JSON from live orchestrator state or persisted review state
+    local sessions_json="[]"
+    if [[ "${ORCH_INITIALIZED:-false}" == "true" ]]; then
+        if [[ ${#ORCH_ACTIVE_SESSIONS[@]} -gt 0 ]]; then
+            local active_keys="" repo_id=""
+            active_keys=$(printf "%s\n" "${!ORCH_ACTIVE_SESSIONS[@]}")
+            while IFS= read -r repo_id; do
+                [[ -z "$repo_id" ]] && continue
+                local sid="${ORCH_ACTIVE_SESSIONS[$repo_id]:-}"
+                local raw_st="${ORCH_SESSION_STATES[$sid]:-generating}"
+                local upper_st="${raw_st^^}"
+                local health="Healthy"
+                [[ "$raw_st" == "stalled" ]] && health="Degraded"
+                [[ "$raw_st" == "error" ]] && health="Unhealthy"
+                sessions_json=$(echo "$sessions_json" | jq -c --arg repo "$repo_id" --arg st "$upper_st" --arg h "$health" ". + [{repo:\$repo,state:\$st,progress:\"active\",health:\$h}]" 2>/dev/null || echo "$sessions_json")
+            done < <(printf "%s\n" "$active_keys")
+        fi
+    else
+        local state_file=""
+        if declare -f get_review_state_file &>/dev/null; then
+            state_file=$(get_review_state_file 2>/dev/null || echo "")
+        fi
+        if [[ -n "$state_file" && -f "$state_file" ]]; then
+            local jq_sessions="[.repos // {} | to_entries[] | select(.value.status == \"in_progress\") | {repo:.key,state:\"GENERATING\",progress:\"active\",health:\"Healthy\"}]"
+            sessions_json=$(jq -c "$jq_sessions" "$state_file" 2>/dev/null || echo "[]")
+        fi
+    fi
+    DASHBOARD_SESSIONS="$sessions_json"
+
+    # Build summary stats from review-state and worktree plans
+    local completed=0 issues=0 prs=0 commits=0 current=0 total=0
+    local state_file=""
+    if declare -f get_review_state_file &>/dev/null; then
+        state_file=$(get_review_state_file 2>/dev/null || echo "")
+    fi
+    if [[ -n "$state_file" && -f "$state_file" ]]; then
+        local jq_comp="[.repos // {} | to_entries[] | select(.value.status == \"completed\")] | length"
+        local jq_tot="[.repos // {} | to_entries[]] | length"
+        local jq_iss="[.repos // {} | to_entries[] | (.value.issues_reviewed // 0)] | add // 0"
+        local jq_pr="[.repos // {} | to_entries[] | (.value.prs_reviewed // 0)] | add // 0"
+        completed=$(jq -r "$jq_comp" "$state_file" 2>/dev/null || echo "0")
+        total=$(jq -r "$jq_tot" "$state_file" 2>/dev/null || echo "0")
+        issues=$(jq -r "$jq_iss" "$state_file" 2>/dev/null || echo "0")
+        prs=$(jq -r "$jq_pr" "$state_file" 2>/dev/null || echo "0")
+    fi
+
+    if [[ "${ORCH_INITIALIZED:-false}" == "true" ]]; then
+        completed=${#ORCH_COMPLETED_REPOS[@]}
+        local n_fail=${#ORCH_FAILED_REPOS[@]}
+        current=$((completed + n_fail))
+        total="${ORCH_TOTAL_REPOS:-$total}"
+    else
+        current="$completed"
+    fi
+
+    local resolved_run_id=""
+    if resolved_run_id=$(dashboard_resolve_run_id "$run_id" 2>/dev/null); then
+        local base="${RU_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/ru}/worktrees"
+        local mapping_file="$base/$resolved_run_id/mapping.json"
+        if [[ -f "$mapping_file" ]]; then
+            local repo_id="" wt_path="" c=0
+            while IFS= read -r repo_id; do
+                [[ -z "$repo_id" ]] && continue
+                wt_path=$(jq -r --arg repo "$repo_id" ".[\$repo].worktree_path // \"\"" "$mapping_file" 2>/dev/null || echo "")
+                if [[ -n "$wt_path" && -f "$wt_path/.ru/review-plan.json" ]]; then
+                    c=$(jq -r ".git.commits // [] | length" "$wt_path/.ru/review-plan.json" 2>/dev/null || echo "0")
+                    [[ "$c" =~ ^[0-9]+$ ]] && commits=$((commits + c))
+                fi
+            done < <(jq -r "keys[]" "$mapping_file" 2>/dev/null)
+        fi
+    fi
+
+    [[ "$completed" =~ ^[0-9]+$ ]] || completed=0
+    [[ "$issues" =~ ^[0-9]+$ ]] || issues=0
+    [[ "$prs" =~ ^[0-9]+$ ]] || prs=0
+    [[ "$commits" =~ ^[0-9]+$ ]] || commits=0
+    [[ "$current" =~ ^[0-9]+$ ]] || current=0
+    [[ "$total" =~ ^[0-9]+$ ]] || total=0
+
+    DASHBOARD_STATS=$(jq -nc \
+        --argjson completed "$completed" \
+        --argjson issues "$issues" \
+        --argjson prs "$prs" \
+        --argjson commits "$commits" \
+        --argjson current "$current" \
+        --argjson total "$total" \
+        "{completed:\$completed,issues:\$issues,prs:\$prs,commits:\$commits,current:\$current,total:\$total}")
+}
+
 run_dashboard() {
     local run_id="$1"
     local start_time="$2"
     local interrupted="false"
 
+    # Explicit non-interactive conflict check
+    if [[ "${CLI_NON_INTERACTIVE_EXPLICIT:-false}" == "true" || "${REVIEW_NON_INTERACTIVE:-false}" == "true" ]]; then
+        log_error "Review dashboard cannot run in --non-interactive mode"
+        return 4
+    fi
+
+    # Require an interactive TTY on stdin and stdout so non-TTY invocations fail fast instead of hanging
+    if [[ ! -t 0 || ! -t 1 ]]; then
+        log_error "Review dashboard requires an interactive terminal (TTY)"
+        return 3
+    fi
+
     # Dashboard requires jq for JSON parsing
     if ! command -v jq &>/dev/null; then
-        log_error "Dashboard requires 'jq' for JSON parsing. Please install jq."
+        log_error "Dashboard requires jq for JSON parsing. Please install jq."
         return 3
     fi
 
@@ -15579,23 +20435,30 @@ run_dashboard() {
     enter_alt_screen
 
     # Handle interrupts: restore terminal and bubble up after cleanup
-    trap 'interrupted="true"; DASHBOARD_STATE[running]="false"' INT TERM
+    trap "interrupted=true; DASHBOARD_STATE[running]=false" INT TERM
 
     # Handle resize
-    trap 'DASHBOARD_STATE[refresh_needed]="true"' SIGWINCH
+    trap "DASHBOARD_STATE[refresh_needed]=true" SIGWINCH
 
     DASHBOARD_STATE[running]="true"
     DASHBOARD_STATE[last_refresh]=0
+    DASHBOARD_STATE[last_exit_code]=0
+    DASHBOARD_STATE[refresh_needed]="true"
 
     while [[ "${DASHBOARD_STATE[running]}" == "true" ]]; do
+        # Advance live orchestration if callback is wired
+        if [[ -n "${DASHBOARD_TICK_CALLBACK:-}" ]] && declare -f "$DASHBOARD_TICK_CALLBACK" &>/dev/null; then
+            "$DASHBOARD_TICK_CALLBACK" || true
+        fi
+
         local now
         now=$(date +%s)
 
-        # Check if refresh needed (every 5 seconds or on demand)
+        # Refresh live state and re-render every second or on demand
         if [[ "${DASHBOARD_STATE[refresh_needed]}" == "true" ]] || \
-           [[ $((now - DASHBOARD_STATE[last_refresh])) -ge 5 ]]; then
+           [[ $((now - DASHBOARD_STATE[last_refresh])) -ge 1 ]]; then
+            dashboard_refresh_state "$run_id"
 
-            # Get current state (these would be populated by the orchestrator)
             local questions_json="${DASHBOARD_QUESTIONS:-[]}"
             local sessions_json="${DASHBOARD_SESSIONS:-[]}"
             local stats_json="${DASHBOARD_STATS:-{\"completed\":0,\"issues\":0,\"prs\":0,\"commits\":0,\"current\":0,\"total\":0}}"
@@ -15608,30 +20471,36 @@ run_dashboard() {
             DASHBOARD_STATE[last_refresh]="$now"
         fi
 
-        # Wait for keypress with timeout (for periodic refresh)
-        local key
-        if key=$(read_keypress 1); then
+        # Wait for keypress with timeout (for periodic tick + refresh)
+        local key="" key_rc=0
+        key=$(read_keypress 1) || key_rc=$?
+        if [[ "$key_rc" -eq 2 ]]; then
+            # EOF on stdin/PTY: exit cleanly instead of busy-looping
+            DASHBOARD_STATE[running]="false"
+            break
+        elif [[ "$key_rc" -eq 0 ]]; then
             local questions_count=0
             local filtered_questions=""
-            if command -v jq &>/dev/null; then
-                filtered_questions=$(filter_questions_json "${DASHBOARD_QUESTIONS:-[]}")
-                questions_count=$(echo "$filtered_questions" | jq 'length' 2>/dev/null || echo 0)
-            fi
+            filtered_questions=$(filter_questions_json "${DASHBOARD_QUESTIONS:-[]}")
+            questions_count=$(echo "$filtered_questions" | jq "length" 2>/dev/null || echo 0)
+            [[ "$questions_count" =~ ^[0-9]+$ ]] || questions_count=0
+
             if [[ "$questions_count" -le 0 ]]; then
                 DASHBOARD_STATE[selected_index]=0
             elif [[ "${DASHBOARD_STATE[selected_index]}" -ge "$questions_count" ]]; then
                 DASHBOARD_STATE[selected_index]=$((questions_count - 1))
             fi
 
-            local action
+            local action=""
             action=$(handle_dashboard_keypress "$key" "$questions_count")
 
             case "$action" in
                 answer:*)
                     local idx="${action#answer:}"
                     if [[ -n "$filtered_questions" ]]; then
-                        dashboard_answer_question "$filtered_questions" "$idx"
+                        dashboard_answer_question "$filtered_questions" "$idx" || true
                     fi
+                    DASHBOARD_STATE[refresh_needed]="true"
                     ;;
                 drill:*)
                     local idx="${action#drill:}"
@@ -15647,41 +20516,41 @@ run_dashboard() {
                 skip:*)
                     local idx="${action#skip:}"
                     if [[ -n "$filtered_questions" ]]; then
-                        dashboard_skip_question "$filtered_questions" "$idx"
+                        dashboard_skip_question "$filtered_questions" "$idx" || true
                     fi
                     DASHBOARD_STATE[refresh_needed]="true"
                     ;;
                 skip_all)
-                    dashboard_skip_all_questions
+                    dashboard_skip_all_questions || true
                     DASHBOARD_STATE[refresh_needed]="true"
                     ;;
                 snooze:*)
                     local idx="${action#snooze:}"
                     if [[ -n "$filtered_questions" ]]; then
-                        dashboard_snooze_question "$filtered_questions" "$idx"
+                        dashboard_snooze_question "$filtered_questions" "$idx" || true
                     fi
                     DASHBOARD_STATE[refresh_needed]="true"
                     ;;
                 template:*)
                     local idx="${action#template:}"
                     if [[ -n "$filtered_questions" ]]; then
-                        dashboard_apply_template "$filtered_questions" "$idx"
+                        dashboard_apply_template "$filtered_questions" "$idx" || true
                     fi
+                    DASHBOARD_STATE[refresh_needed]="true"
                     ;;
                 apply)
-                    # TODO: Apply approved changes
-                    log_verbose "Apply changes requested"
+                    dashboard_apply_selected "$run_id" || true
                     ;;
                 bulk_apply)
-                    log_verbose "Bulk apply safe requested"
+                    dashboard_bulk_apply_safe "$run_id" || true
                     ;;
                 pause)
-                    DASHBOARD_STATE[paused]="true"
-                    log_verbose "Dashboard paused"
+                    review_scheduler_pause
+                    DASHBOARD_STATE[refresh_needed]="true"
                     ;;
                 resume)
-                    DASHBOARD_STATE[paused]="false"
-                    log_verbose "Dashboard resumed"
+                    review_scheduler_resume
+                    DASHBOARD_STATE[refresh_needed]="true"
                     ;;
                 quit)
                     DASHBOARD_STATE[running]="false"
@@ -15708,6 +20577,11 @@ run_dashboard() {
 
     exit_alt_screen
 
+    # Clear transient dashboard pause so subsequent runs are not left paused
+    if declare -f review_scheduler_resume &>/dev/null && review_scheduler_is_paused; then
+        review_scheduler_resume
+    fi
+
     # Restore previous traps
     trap - INT TERM SIGWINCH
     [[ -n "$old_trap_int" ]] && eval "$old_trap_int"
@@ -15717,6 +20591,7 @@ run_dashboard() {
     if [[ "$interrupted" == "true" ]]; then
         return 130
     fi
+    return "${DASHBOARD_STATE[last_exit_code]:-0}"
 }
 
 # Initialize dashboard with data
@@ -15873,6 +20748,7 @@ parse_review_args() {
     REVIEW_STATUS="false"        # status only, no discovery/sessions
     REVIEW_ANALYTICS="false"     # show analytics dashboard
     REVIEW_BASIC_TUI="false"     # basic gum/ANSI TUI for questions
+    REVIEW_DASHBOARD="false"     # interactive review dashboard TUI
     # shellcheck disable=SC2034  # Used by later phases
     REVIEW_RESUME="${RESUME:-false}"  # use global --resume flag
     REVIEW_PUSH="false"          # allow pushing (with apply)
@@ -15899,6 +20775,9 @@ parse_review_args() {
                 ;;
             --basic)
                 REVIEW_BASIC_TUI="true"
+                ;;
+            --dashboard)
+                REVIEW_DASHBOARD="true"
                 ;;
             --mode=*)
                 REVIEW_DRIVER="${arg#--mode=}"
@@ -16219,7 +21098,7 @@ write_json_atomic() {
 # Returns: file contents on stdout (or default if file doesn't exist)
 read_state_json() {
     local file="$1"
-    local default="${2:-{}}"
+    local default="${2:-"{}"}"
 
     acquire_state_lock || { echo "$default"; return 1; }
 
@@ -16392,7 +21271,10 @@ checkpoint_review_state() {
     local run_id="${REVIEW_RUN_ID:-unknown}"
     local mode="${REVIEW_MODE:-plan}"
     local config_hash
-    config_hash=$(get_config_hash)
+    if ! config_hash=$(get_config_hash); then
+        log_error "Review checkpoint was not replaced because configuration could not be read"
+        return 3
+    fi
 
     local questions_pending=0
     local questions_file
@@ -16420,21 +21302,20 @@ checkpoint_review_state() {
     local total=$((completed_count + pending_count))
 
     local checkpoint
-    checkpoint=$(cat <<EOF
-{
+    checkpoint=$(printf '{
   "version": 1,
-  "timestamp": "$now",
-  "run_id": "$run_id",
-  "mode": "$mode",
-  "config_hash": "$config_hash",
-  "repos_total": $total,
-  "repos_completed": $completed_count,
-  "repos_pending": $pending_count,
-  "questions_pending": $questions_pending,
-  "completed_repos": $completed_json,
-  "pending_repos": $pending_json
+  "timestamp": "%s",
+  "run_id": "%s",
+  "mode": "%s",
+  "config_hash": "%s",
+  "repos_total": %s,
+  "repos_completed": %s,
+  "repos_pending": %s,
+  "questions_pending": %s,
+  "completed_repos": %s,
+  "pending_repos": %s
 }
-EOF
+' "$now" "$run_id" "$mode" "$config_hash" "$total" "$completed_count" "$pending_count" "$questions_pending" "$completed_json" "$pending_json"
 )
 
     if ! with_state_lock write_json_atomic "$checkpoint_file" "$checkpoint"; then
@@ -16543,11 +21424,18 @@ cleanup_old_review_state() {
         return 0
     fi
 
-    local cutoff
-    if date --version 2>/dev/null | grep -q GNU; then
-        cutoff=$(date -u -d "$max_age_days days ago" +%Y-%m-%dT%H:%M:%SZ)
+    local cutoff=""
+    if declare -f date_add_days &>/dev/null; then
+        cutoff=$(date_add_days "-${max_age_days}" 2>/dev/null || echo "")
     else
-        cutoff=$(date -u -v-${max_age_days}d +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo "")
+        local iso_re="^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+        if cutoff=$(date -u -d "${max_age_days} days ago" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null) && [[ "$cutoff" =~ $iso_re ]]; then
+            :
+        elif cutoff=$(date -u -v-"${max_age_days}d" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null) && [[ "$cutoff" =~ $iso_re ]]; then
+            :
+        else
+            cutoff=""
+        fi
     fi
 
     if [[ -z "$cutoff" ]]; then
@@ -16724,6 +21612,7 @@ archive_old_digests() {
 
 # Update digest caches for all worktrees in the current review run
 update_repo_digests_from_worktrees() {
+    local -a target_repos=("$@")
     local worktrees_dir mapping_file
     worktrees_dir=$(get_worktrees_dir)
     mapping_file="$worktrees_dir/mapping.json"
@@ -16737,12 +21626,36 @@ update_repo_digests_from_worktrees() {
         return 0
     fi
 
-    local repo_id wt_path
+    local repo_id="" wt_path=""
+    if [[ ${#target_repos[@]} -gt 0 ]]; then
+        local idx=0 n_targets=${#target_repos[@]}
+        while (( idx < n_targets )); do
+            repo_id="${target_repos[$idx]}"
+            idx=$((idx + 1))
+            [[ -z "$repo_id" ]] && continue
+            wt_path=$(jq -r --arg repo "$repo_id" ".[\$repo].worktree_path // \"\"" "$mapping_file" 2>/dev/null || echo "")
+            [[ -n "$wt_path" && -d "$wt_path" ]] && update_digest_cache "$wt_path" "$repo_id"
+        done
+        return 0
+    fi
+
+    # When called without explicit completed repos, only update repos recorded as completed/success
+    local state_file=""
+    if declare -f get_review_state_file &>/dev/null; then
+        state_file=$(get_review_state_file 2>/dev/null || echo "")
+    fi
+    local jq_ok_filter=".repos[\$repo].status == \"completed\" and (.repos[\$repo].outcome // \"success\") == \"success\""
+
     while IFS= read -r repo_id; do
         [[ -z "$repo_id" ]] && continue
-        wt_path=$(jq -r --arg repo "$repo_id" '.[$repo].worktree_path // ""' "$mapping_file")
-        [[ -n "$wt_path" ]] && update_digest_cache "$wt_path" "$repo_id"
-    done < <(jq -r 'keys[]' "$mapping_file" 2>/dev/null)
+        if [[ -n "$state_file" && -f "$state_file" ]]; then
+            if ! jq -e --arg repo "$repo_id" "$jq_ok_filter" "$state_file" >/dev/null 2>&1; then
+                continue
+            fi
+        fi
+        wt_path=$(jq -r --arg repo "$repo_id" ".[\$repo].worktree_path // \"\"" "$mapping_file" 2>/dev/null || echo "")
+        [[ -n "$wt_path" && -d "$wt_path" ]] && update_digest_cache "$wt_path" "$repo_id"
+    done < <(jq -r "keys[]" "$mapping_file" 2>/dev/null)
 }
 
 #------------------------------------------------------------------------------
@@ -16805,9 +21718,8 @@ init_metrics_file() {
         return 0
     fi
 
-    cat > "$metrics_file" <<EOF
-{
-  "period": "$period",
+    printf '{
+  "period": "%s",
   "reviews": {
     "total": 0,
     "repos_reviewed": 0,
@@ -16824,7 +21736,7 @@ init_metrics_file() {
     "by_type": {}
   }
 }
-EOF
+' "$period" > "$metrics_file"
 }
 
 record_decisions_from_plan() {
@@ -16935,11 +21847,14 @@ cmd_review_analytics() {
 
     if [[ ! -f "$metrics_file" ]]; then
         log_warn "No metrics found for period $period"
+        [[ "$JSON_OUTPUT" != true ]] || printf '{"mode":"analytics","period":"%s","metrics":null}\n' "$period"
         return 0
     fi
 
     if [[ "$JSON_OUTPUT" == "true" ]]; then
-        cat "$metrics_file"
+        local metrics_json
+        if ! metrics_json=$(cat "$metrics_file"); then return 3; fi
+        printf '{"mode":"analytics","period":"%s","metrics":%s}\n' "$period" "$metrics_json"
         return 0
     fi
 
@@ -17026,12 +21941,36 @@ ensure_clean_or_fail() {
 }
 
 # Record worktree mapping to JSON file
-# Args: repo_id, worktree_path, branch_name, base_ref
+# Args: repo_id, worktree_path, branch_name, base_ref, main_repo_path, base_sha, base_ref_full
 record_worktree_mapping() {
     local repo_id="$1"
     local wt_path="$2"
     local wt_branch="$3"
     local base_ref="${4:-}"
+    local main_repo_path="${5:-}"
+    local base_sha="${6:-}"
+    local base_ref_full="${7:-}"
+    local origin_push_urls='[]' push_urls
+    if [[ -n "$main_repo_path" ]] && git -C "$main_repo_path" config --get remote.origin.url >/dev/null; then
+        if ! push_urls=$(git -C "$main_repo_path" remote get-url --push --all origin) ||
+           ! origin_push_urls=$(printf '%s\n' "$push_urls" | jq -Rsc 'split("\n") | map(select(length > 0))'); then
+            log_error "Cannot record original publication targets for $repo_id"
+            return 1
+        fi
+    fi
+    if [[ -n "$main_repo_path" && -n "$base_sha" && -z "$base_ref_full" ]]; then
+        if git -C "$main_repo_path" show-ref --verify --quiet "refs/heads/$base_ref"; then
+            base_ref_full="refs/heads/$base_ref"
+        elif git -C "$main_repo_path" show-ref --verify --quiet "refs/tags/$base_ref"; then
+            base_ref_full="refs/tags/$base_ref"
+        elif [[ "$base_ref" =~ ^[0-9a-fA-F]{7,64}$ ]] &&
+             [[ "$(git -C "$main_repo_path" rev-parse --verify "${base_ref}^{commit}" 2>/dev/null)" == "$base_sha" ]]; then
+            base_ref_full="$base_sha"
+        else
+            log_error "Cannot identify original review base ref for $repo_id"
+            return 1
+        fi
+    fi
 
     local worktrees_dir
     worktrees_dir=$(get_worktrees_dir)
@@ -17047,19 +21986,45 @@ record_worktree_mapping() {
             return 1
         fi
 
-        # Initialize if doesn't exist
-        [[ ! -f "$mapping_file" ]] && echo '{}' > "$mapping_file"
+        # Do not expose an empty mapping before the first entry and its Git
+        # snapshot are ready. Readers must see either the old map or the new map.
+        local prior_mapping='{}'
+        if [[ -f "$mapping_file" ]]; then
+            if ! prior_mapping=$(cat "$mapping_file"); then
+                dir_lock_release "$lock_dir"
+                return 1
+            fi
+        fi
 
         local tmp_file="${mapping_file}.tmp.$$"
         [[ -z "$base_ref" ]] && base_ref="HEAD"
 
-        if jq --arg repo "$repo_id" \
+        if run_with_input "$prior_mapping" jq --arg repo "$repo_id" \
               --arg path "$wt_path" \
               --arg branch "$wt_branch" \
               --arg base "$base_ref" \
+              --arg main "$main_repo_path" \
+              --arg sha "$base_sha" \
+              --arg full "$base_ref_full" \
+              --argjson targets "$origin_push_urls" \
+              --arg run "${REVIEW_RUN_ID:-}" \
               --arg created "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-              '.[$repo] = {"worktree_path": $path, "branch": $branch, "base_ref": $base, "created_at": $created}' \
-              "$mapping_file" > "$tmp_file"; then
+              '.[$repo] = {"repo": $repo, "run_id": $run, "worktree_path": $path, "main_repo_path": $main, "branch": $branch, "base_ref": $base, "base_ref_full": $full, "base_sha": $sha, "origin_push_urls": $targets, "created_at": $created}' \
+ > "$tmp_file"; then
+            if [[ -n "$main_repo_path" && -n "$base_sha" ]]; then
+                local original_mapping anchor_sha anchor_ref
+                original_mapping=$(jq -cS --arg repo "$repo_id" '.[$repo]' "$tmp_file") || {
+                    dir_lock_release "$lock_dir"
+                    return 1
+                }
+                anchor_ref="refs/ru/review-mappings/${REVIEW_RUN_ID}/${repo_id//\//_}"
+                if ! anchor_sha=$(printf '%s' "$original_mapping" | git -C "$main_repo_path" hash-object -w --stdin) ||
+                   ! git -C "$main_repo_path" update-ref "$anchor_ref" "$anchor_sha" "${anchor_sha//?/0}"; then
+                    log_error "Cannot record original review mapping for $repo_id (existing anchors cannot be overwritten)"
+                    dir_lock_release "$lock_dir"
+                    return 1
+                fi
+            fi
             if mv "$tmp_file" "$mapping_file"; then
                 dir_lock_release "$lock_dir"
             else
@@ -17076,6 +22041,7 @@ record_worktree_mapping() {
         fi
     else
         log_warn "jq not available, worktree mapping not recorded"
+        return 1
     fi
 }
 
@@ -17134,7 +22100,10 @@ prepare_review_worktrees() {
 
     local worktrees_dir
     worktrees_dir=$(get_worktrees_dir)
-    ensure_dir "$worktrees_dir"
+    if ! ensure_dir "$worktrees_dir" || ! worktrees_dir=$(cd "$worktrees_dir" && pwd -P); then
+        log_error "Cannot prepare review worktrees directory"
+        return 1
+    fi
 
     # Track unique repos (multiple issues/PRs may be in same repo)
     local -A seen_repos=()
@@ -17149,8 +22118,14 @@ prepare_review_worktrees() {
         # Preserve branch pins/custom names from config when possible.
         local config_spec=""
         if declare -F find_repo_spec_for_repo_id >/dev/null; then
-            if config_spec=$(find_repo_spec_for_repo_id "$repo_spec" 2>/dev/null); then
+            if config_spec=$(find_repo_spec_for_repo_id "$repo_spec"); then
                 repo_spec="$config_spec"
+            else
+                local config_spec_rc=$?
+                if [[ "$config_spec_rc" -ne 1 ]]; then
+                    log_error "Cannot prepare review worktrees with incomplete configuration"
+                    return 1
+                fi
             fi
         fi
 
@@ -17201,36 +22176,70 @@ prepare_review_worktrees() {
         git -C "$local_path" fetch --quiet 2>/dev/null || true
 
         # Determine base reference (respect branch pins)
-        local base_ref="${branch:-HEAD}"
-        local base_ref_create="$base_ref"
+        local base_ref="${branch:-}"
+        if [[ -z "$base_ref" ]]; then
+            if ! base_ref=$(git -C "$local_path" symbolic-ref --short HEAD 2>/dev/null); then
+                log_error "Detached base has no target branch for $repo_id"
+                ((failed++))
+                continue
+            fi
+        fi
+        local base_ref_create="refs/heads/$base_ref"
         local is_pinned="false"
         [[ -n "$branch" ]] && is_pinned="true"
 
         if [[ "$is_pinned" == "true" ]]; then
-            # Ensure a local branch exists for apply/merge later (push requires a local branch).
-            if ! git -C "$local_path" rev-parse --verify "$base_ref" >/dev/null 2>&1; then
-                if git -C "$local_path" rev-parse --verify "origin/$base_ref" >/dev/null 2>&1; then
-                    if ! git -C "$local_path" branch --track "$base_ref" "origin/$base_ref" >/dev/null 2>&1; then
-                        log_error "Failed to create local tracking branch $base_ref for $repo_id"
-                        ((failed++))
-                        continue
-                    fi
-                fi
-            fi
-
-            # Prefer the local branch if available; otherwise fall back to remote ref.
-            if git -C "$local_path" rev-parse --verify "$base_ref" >/dev/null 2>&1; then
+            # Keep the original namespace explicit. A tag must not become a
+            # same-named branch during preparation or later application.
+            if [[ "$base_ref" == refs/heads/* || "$base_ref" == refs/tags/* ]]; then
                 base_ref_create="$base_ref"
-            elif git -C "$local_path" rev-parse --verify "origin/$base_ref" >/dev/null 2>&1; then
-                base_ref_create="origin/$base_ref"
+            elif git -C "$local_path" show-ref --verify --quiet "refs/heads/$base_ref"; then
+                base_ref_create="refs/heads/$base_ref"
+            elif git -C "$local_path" show-ref --verify --quiet "refs/tags/$base_ref"; then
+                base_ref_create="refs/tags/$base_ref"
+            elif git -C "$local_path" show-ref --verify --quiet "refs/remotes/origin/$base_ref"; then
+                if ! git -C "$local_path" branch --track "$base_ref" "refs/remotes/origin/$base_ref" >/dev/null 2>&1; then
+                    log_error "Failed to create local tracking branch $base_ref for $repo_id"
+                    ((failed++))
+                    continue
+                fi
+                base_ref_create="refs/heads/$base_ref"
+            elif [[ "$base_ref" =~ ^[0-9a-fA-F]{7,64}$ ]] &&
+                 base_ref_create=$(git -C "$local_path" rev-parse --verify "${base_ref}^{commit}" 2>/dev/null); then
+                # A commit pin is an immutable object identity, never a
+                # publication branch or a same-named tag fallback.
+                :
+            else
+                log_error "Cannot resolve requested review pin $base_ref for $repo_id"
+                ((failed++))
+                continue
             fi
         fi
 
         log_debug "Using base ref: $base_ref (pinned: $is_pinned)"
 
+        local base_sha main_repo_path
+        if ! base_sha=$(git -C "$local_path" rev-parse --verify "${base_ref_create}^{commit}" 2>/dev/null) ||
+           ! main_repo_path=$(cd "$local_path" && pwd -P); then
+            log_error "Cannot resolve review base for $repo_id"
+            ((failed++))
+            continue
+        fi
+
         # Check if worktree already exists
         if [[ -d "$wt_path" ]]; then
-            log_warn "Worktree already exists, reusing: $wt_path"
+            # Reusing a run must retain its original base, not stamp a new
+            # mapping onto an agent's already-modified worktree.
+            local saved_mapping
+            if ! saved_mapping=$(jq -ce --arg repo "$repo_id" '.[$repo]' "$worktrees_dir/mapping.json" 2>/dev/null) ||
+               [[ "$(run_with_input "$saved_mapping" jq -r '.worktree_path')" != "$wt_path" ]]; then
+                log_error "Existing worktree lacks its original mapping: $wt_path"
+                ((failed++))
+                continue
+            fi
+            log_info "Reusing mapped worktree: $wt_path"
+            ((prepared++))
+            continue
         else
             # Create worktree with new branch
             if ! git -C "$local_path" worktree add -b "$wt_branch" "$wt_path" "$base_ref_create" >/dev/null 2>&1; then
@@ -17250,9 +22259,10 @@ prepare_review_worktrees() {
         prepare_repo_digest_for_worktree "$repo_id" "$wt_path" || true
 
         # Record mapping for later phases
-        if ! record_worktree_mapping "$repo_id" "$wt_path" "$wt_branch" "$base_ref"; then
-            log_warn "Worktree created but mapping failed for $repo_id"
-            # Continue anyway - worktree is usable, just not tracked
+        if ! record_worktree_mapping "$repo_id" "$wt_path" "$wt_branch" "$base_ref" "$main_repo_path" "$base_sha" "$base_ref_create"; then
+            log_error "Worktree created but mapping failed for $repo_id"
+            ((failed++))
+            continue
         fi
 
         log_verbose "Created worktree: $repo_id → $wt_path"
@@ -17390,7 +22400,7 @@ worktree_exists() {
 gh_api_graphql_repo_batch() {
     local chunk="$1"
     local q="query {"
-    local i=0
+    local i=0 repo_id
 
     while IFS= read -r repo_id; do
         [[ -z "$repo_id" ]] && continue
@@ -17405,24 +22415,134 @@ gh_api_graphql_repo_batch() {
         q+=" nameWithOwner isArchived isFork updatedAt"
         # Issues with metadata for scoring
         q+=" issues(states:OPEN, first:50, orderBy:{field:CREATED_AT, direction:DESC}) {"
+        q+="   pageInfo { hasNextPage endCursor }"
         q+="   nodes { number title createdAt updatedAt"
-        q+="     labels(first:10) { nodes { name } }"
+        q+="     labels(first:10) { totalCount nodes { name } }"
         q+="   }"
         q+=" }"
         # PRs with metadata for scoring
         q+=" pullRequests(states:OPEN, first:20, orderBy:{field:CREATED_AT, direction:DESC}) {"
+        q+="   pageInfo { hasNextPage endCursor }"
         q+="   nodes { number title createdAt updatedAt isDraft"
-        q+="     labels(first:10) { nodes { name } }"
+        q+="     labels(first:10) { totalCount nodes { name } }"
         q+="   }"
         q+=" }"
         q+=" }"
         ((i++))
-    done <<< "$chunk"
+    done < <(printf '%s\n' "$chunk")
 
     q+=" }"
 
     # Execute query via gh CLI
-    retry_with_backoff --capture=stdout 3 1 -- gh api graphql -f query="$q"
+    local response
+    if [[ "$i" -eq 0 ]]; then
+        printf '%s\n' '{"data":{}}'
+        return 0
+    fi
+    response=$(retry_with_backoff --capture=stdout 3 1 -- gh api graphql -f query="$q") || return $?
+    if ! printf '%s\n' "$response" | jq -e --argjson count "$i" '.data | type == "object" and length == $count' >/dev/null; then
+        printf '%s\n' "$response" | jq -r '.errors[]? | "GitHub: \(.message)"' >&2
+        log_error "GraphQL discovery omitted a requested repository"
+        return 1
+    fi
+    complete_graphql_work_items "$response"
+}
+
+# Complete only the connections truncated by the batched first request. Normal
+# small repositories still share one request; larger backlogs and label sets
+# must be complete before callers may report an empty or finished discovery.
+complete_graphql_work_items() {
+    local response="$1" pages alias connection repo_id cursor owner name query
+    local index number labels
+    if ! printf '%s\n' "$response" | jq -e '
+        ((.errors // []) | length) == 0 and (.data | type == "object") and
+        all(.data[]; type == "object" and (.nameWithOwner | type == "string") and
+            all(.issues, .pullRequests;
+                (.nodes | type == "array") and
+                (.pageInfo.hasNextPage | type == "boolean") and
+                all(.nodes[]; (.labels.nodes | type == "array") and
+                    (.labels.totalCount | type == "number"))))
+    ' >/dev/null; then
+        printf '%s\n' "$response" | jq -r '.errors[]? | "GitHub \((.path // []) | map(tostring) | join(".")): \(.message)"' >&2
+        log_error "GraphQL discovery returned errors or an incomplete repository response"
+        return 1
+    fi
+
+    while IFS=$'\t' read -r alias connection repo_id cursor; do
+        [[ -n "$alias" ]] || continue
+        if [[ -z "$cursor" || "$cursor" == null ]]; then
+            log_error "GraphQL discovery omitted a continuation cursor for $repo_id"
+            return 1
+        fi
+        owner="${repo_id%%/*}"
+        name="${repo_id#*/}"
+        query='query($owner:String!,$name:String!,$endCursor:String) { repository(owner:$owner,name:$name) {'
+        query+=" $connection(states:OPEN,first:100,after:\$endCursor,orderBy:{field:CREATED_AT,direction:DESC}) {"
+        query+=' pageInfo { hasNextPage endCursor } nodes { number title createdAt updatedAt'
+        [[ "$connection" != pullRequests ]] || query+=' isDraft'
+        query+=' labels(first:10) { totalCount nodes { name } } } } } }'
+        pages=$(retry_with_backoff --capture=stdout 3 1 -- gh api graphql --paginate \
+            -f query="$query" -f owner="$owner" -f name="$name" -f endCursor="$cursor") || return $?
+        pages=$(printf '%s\n' "$pages" | jq -s .) || return 1
+        if ! printf '%s\n' "$pages" | jq -e --arg kind "$connection" '
+            type == "array" and length > 0 and
+            all(.[]; ((.errors // []) | length) == 0 and
+                (.data.repository[$kind].nodes | type == "array") and
+                (.data.repository[$kind].pageInfo.hasNextPage | type == "boolean") and
+                all(.data.repository[$kind].nodes[];
+                    (.labels.nodes | type == "array") and (.labels.totalCount | type == "number"))) and
+            (.[-1].data.repository[$kind].pageInfo.hasNextPage == false)
+        ' >/dev/null; then
+            printf '%s\n' "$pages" | jq -r '.[] | .errors[]? | "GitHub: \(.message)"' >&2
+            log_error "GraphQL discovery could not finish $repo_id $connection"
+            return 1
+        fi
+        response=$(printf '%s\n%s\n' "$response" "$pages" | jq -cs --arg alias "$alias" --arg kind "$connection" '
+            .[1] as $pages | .[0] |
+            .data[$alias][$kind].nodes += [$pages[].data.repository[$kind].nodes[]] |
+            .data[$alias][$kind].nodes |= unique_by(.number) |
+            .data[$alias][$kind].pageInfo = $pages[-1].data.repository[$kind].pageInfo
+        ') || return 1
+    done < <(printf '%s\n' "$response" | jq -r '
+        .data | to_entries[] | .key as $alias | .value as $repo |
+        select($repo.isArchived != true and $repo.isFork != true) |
+        ("issues", "pullRequests") as $kind |
+        select($repo[$kind].pageInfo.hasNextPage == true) |
+        [$alias, $kind, $repo.nameWithOwner, $repo[$kind].pageInfo.endCursor] | @tsv
+    ')
+
+    # REST label pagination avoids a separate nested GraphQL cursor for every
+    # item. Only items with more than the initial ten labels need this request.
+    while IFS=$'\t' read -r alias connection index repo_id number; do
+        [[ -n "$alias" ]] || continue
+        labels=$(retry_with_backoff --capture=stdout 3 1 -- gh api --paginate \
+            "repos/$repo_id/issues/$number/labels?per_page=100") || return $?
+        labels=$(printf '%s\n' "$labels" | jq -s .) || return 1
+        if ! printf '%s\n' "$labels" | jq -e '
+            type == "array" and length > 0 and
+            all(.[]; type == "array" and all(.[]; .name | type == "string"))
+        ' >/dev/null; then
+            log_error "GitHub discovery could not finish labels for $repo_id#$number"
+            return 1
+        fi
+        response=$(printf '%s\n%s\n' "$response" "$labels" | jq -cs \
+            --arg alias "$alias" --arg kind "$connection" --argjson index "$index" '
+            (.[1] | add | unique_by(.name)) as $labels | .[0] |
+            if ($labels | length) < .data[$alias][$kind].nodes[$index].labels.totalCount then
+                error("Label pagination returned fewer labels than discovery advertised")
+            else
+                .data[$alias][$kind].nodes[$index].labels = {nodes: $labels, totalCount: ($labels | length)}
+            end
+        ') || return 1
+    done < <(printf '%s\n' "$response" | jq -r '
+        .data | to_entries[] | .key as $alias | .value as $repo |
+        select($repo.isArchived != true and $repo.isFork != true) |
+        ("issues", "pullRequests") as $kind |
+        $repo[$kind].nodes | to_entries[] |
+        select(.value.labels.totalCount > (.value.labels.nodes | length)) |
+        [$alias, $kind, .key, $repo.nameWithOwner, .value.number] | @tsv
+    ')
+    printf '%s\n' "$response"
 }
 
 # Parse GraphQL response into work items (TSV format)
@@ -17431,7 +22551,14 @@ gh_api_graphql_repo_batch() {
 parse_graphql_work_items() {
     local resp="$1"
 
-    echo "$resp" | jq -r '
+    if ! printf '%s\n' "$resp" | jq -e '
+        ((.errors // []) | length) == 0 and (.data | type == "object") and
+        all(.data[]; type == "object")
+    ' >/dev/null; then
+        log_error "Cannot parse incomplete GitHub discovery results"
+        return 1
+    fi
+    printf '%s\n' "$resp" | jq -r '
         .data | to_entries[] | select(.value != null) |
         select(.value.isArchived != true) |
         select(.value.isFork != true) |
@@ -17439,18 +22566,18 @@ parse_graphql_work_items() {
         (
             # Issues
             ($repo.issues.nodes // [])[] |
-            [$repo.nameWithOwner, "issue", .number, .title,
-             ([.labels.nodes[].name] | join(",")),
+            [$repo.nameWithOwner, "issue", .number, (.title | gsub("[|]"; " ")),
+             ([.labels.nodes[].name] | join(",") | gsub("[|]"; " ")),
              .createdAt, .updatedAt, "false"] | @tsv
         ),
         (
             # PRs
             ($repo.pullRequests.nodes // [])[] |
-            [$repo.nameWithOwner, "pr", .number, .title,
-             ([.labels.nodes[].name] | join(",")),
+            [$repo.nameWithOwner, "pr", .number, (.title | gsub("[|]"; " ")),
+             ([.labels.nodes[].name] | join(",") | gsub("[|]"; " ")),
              .createdAt, .updatedAt, (.isDraft | tostring)] | @tsv
         )
-    ' 2>/dev/null
+    '
 }
 
 #------------------------------------------------------------------------------
@@ -17532,21 +22659,31 @@ calculate_item_priority_score() {
         score=$((score + 10))
     fi
 
-    # Component 2: Label-Based Priority (0-50 points)
-    if echo "$labels" | grep -qiE 'security|critical'; then
-        score=$((score + 50))
-    elif echo "$labels" | grep -qiE 'bug|urgent'; then
-        score=$((score + 30))
-    elif echo "$labels" | grep -qiE 'enhancement|feature'; then
-        score=$((score + 10))
-    fi
+    # Explicit security/critical labels must reach the CRITICAL threshold,
+    # including a new issue with no age or recent-update bonus.
+    local remaining_labels="${labels,,}" critical_label=false bug_label=false label label_score=0
+    while [[ -n "$remaining_labels" ]]; do
+        label="${remaining_labels%%,*}"
+        if [[ "$remaining_labels" == *,* ]]; then
+            remaining_labels="${remaining_labels#*,}"
+        else
+            remaining_labels=""
+        fi
+        case "$label" in
+            security|critical) critical_label=true; bug_label=true; label_score=150; break ;;
+            bug) bug_label=true; label_score=$((label_score < 30 ? 30 : label_score)) ;;
+            urgent) label_score=$((label_score < 30 ? 30 : label_score)) ;;
+            enhancement|feature) label_score=$((label_score < 10 ? 10 : label_score)) ;;
+        esac
+    done
+    score=$((score + label_score))
 
     # Component 3: Age Factor
     local age_days
     age_days=$(days_since_timestamp "$created_at")
 
     # Bug/security items: older = more urgent
-    if echo "$labels" | grep -qiE 'bug|security|critical'; then
+    if [[ "$bug_label" == true ]]; then
         if [[ $age_days -gt 60 ]]; then
             score=$((score + 50))
         elif [[ $age_days -gt 30 ]]; then
@@ -17575,6 +22712,8 @@ calculate_item_priority_score() {
     if item_recently_reviewed "$item_key"; then
         score=$((score - 20))
     fi
+    # Review recency may change ordering within CRITICAL, not hide the label.
+    [[ "$critical_label" != true || $score -ge 150 ]] || score=150
 
     # Ensure non-negative
     [[ $score -lt 0 ]] && score=0
@@ -17630,8 +22769,12 @@ passes_priority_threshold() {
 score_and_sort_work_items() {
     local tsv_input="$1"
     local threshold="${2:-all}"
+    local tsv_line repo_id item_type number title labels created_at updated_at is_draft
 
-    while IFS=$'\t' read -r repo_id item_type number title labels created_at updated_at is_draft; do
+    while IFS= read -r tsv_line; do
+        # Bash treats tabs as IFS whitespace and collapses empty label fields.
+        # The producer already normalizes pipes in titles and label names.
+        IFS='|' run_with_input "${tsv_line//$'\t'/|}" read -r repo_id item_type number title labels created_at updated_at is_draft
         [[ -z "$repo_id" ]] && continue
 
         local score
@@ -17645,7 +22788,7 @@ score_and_sort_work_items() {
             printf '%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
                 "$score" "$level" "$repo_id" "$item_type" "$number" "$title" "$labels" "$created_at" "$updated_at" "$is_draft"
         fi
-    done <<< "$tsv_input" | sort -t$'\t' -k1 -rn
+    done < <(printf '%s\n' "$tsv_input") | sort -t$'\t' -k1,1nr -k3,3 -k4,4 -k5,5n
 }
 
 # Convert repo spec to owner/repo format (GitHub only)
@@ -17676,6 +22819,7 @@ discover_work_items() {
     local priority_filter="$2"
     local max_repos="$3"
     local allowed_repos="${4:-}"
+    local line spec repo
 
     local -A allowed_repo_map=()
     if [[ -n "$allowed_repos" ]]; then
@@ -17690,28 +22834,41 @@ discover_work_items() {
     # Check for jq (required for parsing)
     if ! command -v jq &>/dev/null; then
         log_warn "jq is required for work item discovery"
-        return 0
+        return 3
     fi
 
     # Check for gh CLI
     if ! command -v gh &>/dev/null; then
         log_warn "gh CLI is required for work item discovery"
-        return 0
+        return 3
     fi
 
     # Load all configured repos
+    local configured_repos
+    if ! configured_repos=$(get_all_repos); then
+        log_error "Could not read configured repositories; discovery is incomplete"
+        return 1
+    fi
     local -a all_repos=()
     while IFS= read -r line; do
         [[ -n "$line" ]] && all_repos+=("$line")
-    done < <(get_all_repos)
+    done < <(printf '%s\n' "$configured_repos")
 
     if [[ ${#all_repos[@]} -eq 0 ]]; then
         log_verbose "No configured repos"
         return 0
     fi
 
+    # --repos=PATTERN and positional repo arguments: keep a repo that matches
+    # any of the space-separated patterns
+    local -a repo_patterns=()
+    if [[ -n "${REVIEW_REPOS_PATTERN:-}" ]]; then
+        run_with_input "$REVIEW_REPOS_PATTERN" read -ra repo_patterns
+    fi
+
     # Convert to GitHub IDs (filter non-GitHub repos)
     local -a github_repos=()
+    local repo_pattern repo_selected
     for spec in "${all_repos[@]}"; do
         local github_id
         github_id=$(repo_spec_to_github_id "$spec")
@@ -17719,12 +22876,26 @@ discover_work_items() {
             if [[ ${#allowed_repo_map[@]} -gt 0 && -z "${allowed_repo_map[$github_id]:-}" ]]; then
                 continue
             fi
+            if [[ ${#repo_patterns[@]} -gt 0 ]]; then
+                repo_selected=false
+                for repo_pattern in "${repo_patterns[@]}"; do
+                    if repo_matches_filter "$repo_pattern" "$github_id" "${github_id##*/}" "$spec"; then
+                        repo_selected=true
+                        break
+                    fi
+                done
+                [[ "$repo_selected" == true ]] || continue
+            fi
             github_repos+=("$github_id")
         fi
     done
 
     if [[ ${#github_repos[@]} -eq 0 ]]; then
-        log_verbose "No GitHub repos configured"
+        if [[ ${#repo_patterns[@]} -gt 0 ]]; then
+            log_warn "No configured GitHub repos match: ${REVIEW_REPOS_PATTERN}"
+        else
+            log_verbose "No GitHub repos configured"
+        fi
         return 0
     fi
 
@@ -17746,10 +22917,11 @@ discover_work_items() {
             local response
             if response=$(gh_api_graphql_repo_batch "$chunk"); then
                 local parsed_items
-                parsed_items=$(parse_graphql_work_items "$response")
+                parsed_items=$(parse_graphql_work_items "$response") || return 1
                 [[ -n "$parsed_items" ]] && all_work_items+="${parsed_items}"$'\n'
             else
-                log_warn "GraphQL batch query failed"
+                log_error "GraphQL batch query failed; discovery is incomplete"
+                return 1
             fi
             chunk=""
             count=0
@@ -17762,28 +22934,33 @@ discover_work_items() {
         local response
         if response=$(gh_api_graphql_repo_batch "$chunk"); then
             local parsed_items
-            parsed_items=$(parse_graphql_work_items "$response")
+            parsed_items=$(parse_graphql_work_items "$response") || return 1
             [[ -n "$parsed_items" ]] && all_work_items+="${parsed_items}"$'\n'
         else
-            log_warn "GraphQL batch query failed"
+            log_error "GraphQL batch query failed; discovery is incomplete"
+            return 1
         fi
     fi
 
-    # Parse work items into array (pipe-separated format)
-    # Format: repo_id|type|number|title|labels|created_at|updated_at|is_draft
-    while IFS=$'\t' read -r repo_id item_type number title labels created_at updated_at is_draft; do
-        [[ -z "$repo_id" ]] && continue
-        # Sanitize fields that might contain pipes
-        title="${title//|/ }"
-        labels="${labels//|/ }"
-        # Convert TSV to pipe-separated for easier parsing later
-        _items_ref+=("${repo_id}|${item_type}|${number}|${title}|${labels}|${created_at}|${updated_at}|${is_draft}")
-    done <<< "$all_work_items"
-
-    # Apply max_repos limit if specified
-    if [[ -n "$max_repos" ]] && [[ ${#_items_ref[@]} -gt $max_repos ]]; then
-        _items_ref=("${_items_ref[@]:0:$max_repos}")
-    fi
+    # Rank/filter the complete backlog before applying a repository budget.
+    # Keep every matching item for each selected repo, including empty labels.
+    local sorted_items row item repo_id selected_count=0
+    local -A selected_repos=()
+    sorted_items=$(score_and_sort_work_items "$all_work_items" "$priority_filter") || return 1
+    while IFS= read -r row; do
+        [[ -n "$row" ]] || continue
+        item="${row#*$'\t'}"
+        item="${item#*$'\t'}"
+        repo_id="${item%%$'\t'*}"
+        if [[ -z "${selected_repos[$repo_id]:-}" ]]; then
+            if [[ -n "$max_repos" ]] && (( selected_count >= max_repos )); then
+                continue
+            fi
+            selected_repos["$repo_id"]=1
+            ((selected_count++))
+        fi
+        _items_ref+=("${item//$'\t'/|}")
+    done < <(printf '%s\n' "$sorted_items")
 
     log_verbose "Discovered ${#_items_ref[@]} work item(s)"
 }
@@ -17832,7 +23009,8 @@ show_discovery_summary_ansi() {
 
     _is_valid_var_name "$items_name" || return 1
     local -a _ds_items=()
-    eval "_ds_items=(\"\${${items_name}[@]-}\")"
+    local _ds_ref="${items_name}[@]"
+    [[ -z "${!_ds_ref+x}" ]] || _ds_items=("${!_ds_ref}")
 
     local BOLD="\033[1m"
     local RED="\033[31m"
@@ -17863,7 +23041,7 @@ show_discovery_summary_ansi() {
         local i=0
         for item in "${_ds_items[@]:0:$display_count}"; do
             ((i++))
-            IFS="|" read -r repo_id item_type number title labels created_at updated_at is_draft <<< "$item"
+            IFS="|" run_with_input "$item" read -r repo_id item_type number title labels created_at updated_at is_draft
 
             # Calculate score and level for display
             local score level
@@ -17892,7 +23070,8 @@ show_discovery_summary_gum() {
 
     _is_valid_var_name "$items_name" || return 1
     local -a _ds_items=()
-    eval "_ds_items=(\"\${${items_name}[@]-}\")"
+    local _ds_ref="${items_name}[@]"
+    [[ -z "${!_ds_ref+x}" ]] || _ds_items=("${!_ds_ref}")
 
     # Header
     gum style --border rounded --padding "0 2" --border-foreground "#fab387" \
@@ -17919,7 +23098,7 @@ show_discovery_summary_gum() {
         local i=0
         for item in "${_ds_items[@]:0:$display_count}"; do
             ((i++))
-            IFS="|" read -r repo_id item_type number title labels created_at updated_at is_draft <<< "$item"
+            IFS="|" run_with_input "$item" read -r repo_id item_type number title labels created_at updated_at is_draft
 
             local score level badge_color
             score=$(calculate_item_priority_score "$item_type" "$labels" "$created_at" "$updated_at" "$is_draft" "$repo_id" "$number")
@@ -17953,7 +23132,8 @@ show_discovery_summary_json() {
 
     _is_valid_var_name "$items_name" || return 1
     local -a _ds_items=()
-    eval "_ds_items=(\"\${${items_name}[@]-}\")"
+    local _ds_ref="${items_name}[@]"
+    [[ -z "${!_ds_ref+x}" ]] || _ds_items=("${!_ds_ref}")
 
     local items_json="[]"
 
@@ -17963,7 +23143,7 @@ show_discovery_summary_json() {
 
         local item_list=""
         for item in "${_ds_items[@]:0:$display_count}"; do
-            IFS="|" read -r repo_id item_type number title labels created_at updated_at is_draft <<< "$item"
+            IFS="|" run_with_input "$item" read -r repo_id item_type number title labels created_at updated_at is_draft
 
             local score level
             score=$(calculate_item_priority_score "$item_type" "$labels" "$created_at" "$updated_at" "$is_draft" "$repo_id" "$number")
@@ -17979,14 +23159,13 @@ show_discovery_summary_json() {
         items_json="[$item_list]"
     fi
 
-    cat <<EOF
-{
-  "total": $total,
-  "by_type": {"issues": $issues, "prs": $prs},
-  "by_priority": {"critical": $critical, "high": $high, "normal": $normal, "low": $low},
-  "top_items": $items_json
+    printf '{
+  "total": %s,
+  "by_type": {"issues": %s, "prs": %s},
+  "by_priority": {"critical": %s, "high": %s, "normal": %s, "low": %s},
+  "top_items": %s
 }
-EOF
+' "$total" "$issues" "$prs" "$critical" "$high" "$normal" "$low" "$items_json"
 }
 
 # Main discovery summary function
@@ -18006,7 +23185,7 @@ show_discovery_summary() {
     local issues=0 prs=0
 
     for item in "${items[@]}"; do
-        IFS="|" read -r repo_id item_type number title labels created_at updated_at is_draft <<< "$item"
+        IFS="|" run_with_input "$item" read -r repo_id item_type number title labels created_at updated_at is_draft
 
         # Count by type
         case "$item_type" in
@@ -18044,12 +23223,17 @@ show_discovery_summary() {
 # Count configured GitHub repos (for discovery summary)
 count_github_repos() {
     local count=0
+    local configured_repos
+    if ! configured_repos=$(get_all_repos); then
+        log_error "Could not count configured GitHub repositories"
+        return 3
+    fi
     while IFS= read -r line; do
         [[ -z "$line" ]] && continue
         local github_id
         github_id=$(repo_spec_to_github_id "$line")
         [[ -n "$github_id" ]] && ((count++))
-    done < <(get_all_repos)
+    done < <(printf '%s\n' "$configured_repos")
     echo "$count"
 }
 
@@ -18060,7 +23244,7 @@ build_review_items_json() {
     local item_list=""
 
     for item in "${items[@]}"; do
-        IFS="|" read -r repo_id item_type number title labels created_at updated_at is_draft <<< "$item"
+        IFS="|" run_with_input "$item" read -r repo_id item_type number title labels created_at updated_at is_draft
         [[ -z "$repo_id" ]] && continue
 
         local score level number_json labels_json
@@ -18106,7 +23290,7 @@ build_review_summary_json() {
     local -A unique_repos=()
 
     for item in "${items[@]}"; do
-        IFS="|" read -r repo_id item_type number title labels created_at updated_at is_draft <<< "$item"
+        IFS="|" run_with_input "$item" read -r repo_id item_type number title labels created_at updated_at is_draft
         [[ -z "$repo_id" ]] && continue
         unique_repos["$repo_id"]=1
 
@@ -18182,7 +23366,7 @@ build_review_completion_json() {
     local start_epoch="$3"
     local exit_code="$4"
     shift 4
-    local items=("$@")
+    local -a items=("$@")
 
     local end_epoch duration_seconds
     end_epoch=$(date +%s)
@@ -18192,35 +23376,110 @@ build_review_completion_json() {
     fi
 
     local -A unique_repos=()
-    local item
-    for item in "${items[@]}"; do
-        IFS="|" read -r repo_id _ _ _ _ _ _ _ <<< "$item"
+    local item="" repo_id="" idx=0 n_items=${#items[@]}
+    while (( idx < n_items )); do
+        item="${items[$idx]}"
+        repo_id=""
+        IFS="|" run_with_input "$item" read -r repo_id _ _ _ _ _ _ _
         [[ -n "$repo_id" ]] && unique_repos["$repo_id"]=1
+        idx=$((idx + 1))
     done
 
-    local repos_reviewed=${#unique_repos[@]}
+    local status="complete"
+    if [[ "$exit_code" -eq 5 ]]; then
+        status="interrupted"
+    elif [[ "$exit_code" -ne 0 ]]; then
+        status="failed"
+    fi
+
+    local repos_reviewed=0
     local items_processed=${#items[@]}
+    local items_fixed=0 items_skipped=0 items_needs_info=0 commits_created=0
+    local questions_asked="${COST_BUDGET_QUESTIONS_ASKED:-0}"
+    [[ "$questions_asked" =~ ^[0-9]+$ ]] || questions_asked=0
+    local repos_json="{}"
+
+    local state_file=""
+    if declare -f get_review_state_file &>/dev/null; then
+        state_file=$(get_review_state_file 2>/dev/null || echo "")
+    fi
+    local wt_base="${RU_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/ru}/worktrees/${run_id}"
+    local mapping_file="$wt_base/mapping.json"
+
+    if [[ -n "$state_file" && -f "$state_file" ]]; then
+        local state_has_repos=0
+        state_has_repos=$(jq -r "(.repos // {}) | length" "$state_file" 2>/dev/null || echo "0")
+        [[ "$state_has_repos" =~ ^[0-9]+$ ]] || state_has_repos=0
+
+        if [[ "$state_has_repos" -gt 0 ]]; then
+            local jq_build_repos="
+                .repos // {} | with_entries(
+                    .value = {
+                        status: (.value.status // \"unknown\"),
+                        outcome: (.value.outcome // null),
+                        issues_reviewed: (.value.issues_reviewed // 0),
+                        prs_reviewed: (.value.prs_reviewed // 0)
+                    }
+                )
+            "
+            repos_json=$(jq -c "$jq_build_repos" "$state_file" 2>/dev/null || echo "{}")
+            local jq_comp_count="[.repos // {} | to_entries[] | select(.value.status == \"completed\")] | length"
+            repos_reviewed=$(jq -r "$jq_comp_count" "$state_file" 2>/dev/null || echo "0")
+            [[ "$repos_reviewed" =~ ^[0-9]+$ ]] || repos_reviewed=0
+        fi
+    fi
+
+    # Fallback when called standalone without state file
+    if [[ "$repos_reviewed" -eq 0 && "$repos_json" == "{}" && "$exit_code" -eq 0 ]]; then
+        repos_reviewed=${#unique_repos[@]}
+    fi
+
+    # Accumulate plan counts from worktrees when mapping exists
+    if [[ -f "$mapping_file" ]]; then
+        local m_repo="" wt_path="" plan_file=""
+        local jq_fix="[.items[]? | select(.decision == \"fix\")] | length"
+        local jq_skip="[.items[]? | select(.decision == \"skip\")] | length"
+        local jq_ni="[.items[]? | select(.decision == \"needs-info\")] | length"
+        local jq_commits=".git.commits // [] | length"
+        while IFS= read -r m_repo; do
+            [[ -z "$m_repo" ]] && continue
+            wt_path=$(jq -r --arg repo "$m_repo" ".[\$repo].worktree_path // \"\"" "$mapping_file" 2>/dev/null || echo "")
+            plan_file="$wt_path/.ru/review-plan.json"
+            if [[ -n "$wt_path" && -f "$plan_file" ]]; then
+                local f_cnt=0 s_cnt=0 n_cnt=0 c_cnt=0
+                f_cnt=$(jq -r "$jq_fix" "$plan_file" 2>/dev/null || echo "0")
+                s_cnt=$(jq -r "$jq_skip" "$plan_file" 2>/dev/null || echo "0")
+                n_cnt=$(jq -r "$jq_ni" "$plan_file" 2>/dev/null || echo "0")
+                c_cnt=$(jq -r "$jq_commits" "$plan_file" 2>/dev/null || echo "0")
+                [[ "$f_cnt" =~ ^[0-9]+$ ]] && items_fixed=$((items_fixed + f_cnt))
+                [[ "$s_cnt" =~ ^[0-9]+$ ]] && items_skipped=$((items_skipped + s_cnt))
+                [[ "$n_cnt" =~ ^[0-9]+$ ]] && items_needs_info=$((items_needs_info + n_cnt))
+                [[ "$c_cnt" =~ ^[0-9]+$ ]] && commits_created=$((commits_created + c_cnt))
+            fi
+        done < <(jq -r "keys[]" "$mapping_file" 2>/dev/null)
+    fi
 
     local summary_json
     summary_json=$(jq -n \
         --argjson repos_reviewed "$repos_reviewed" \
         --argjson items_processed "$items_processed" \
-        --argjson items_fixed 0 \
-        --argjson items_skipped 0 \
-        --argjson items_needs_info 0 \
-        --argjson commits_created 0 \
-        --argjson questions_asked 0 \
+        --argjson items_fixed "$items_fixed" \
+        --argjson items_skipped "$items_skipped" \
+        --argjson items_needs_info "$items_needs_info" \
+        --argjson commits_created "$commits_created" \
+        --argjson questions_asked "$questions_asked" \
         --argjson duration_seconds "$duration_seconds" \
-        '{repos_reviewed:$repos_reviewed,items_processed:$items_processed,items_fixed:$items_fixed,items_skipped:$items_skipped,items_needs_info:$items_needs_info,commits_created:$commits_created,questions_asked:$questions_asked,duration_seconds:$duration_seconds}')
+        "{repos_reviewed:\$repos_reviewed,items_processed:\$items_processed,items_fixed:\$items_fixed,items_skipped:\$items_skipped,items_needs_info:\$items_needs_info,commits_created:\$commits_created,questions_asked:\$questions_asked,duration_seconds:\$duration_seconds}")
 
     jq -n \
         --arg command "review" \
         --arg mode "$mode" \
         --arg run_id "$run_id" \
-        --arg status "complete" \
+        --arg status "$status" \
         --argjson exit_code "$exit_code" \
         --argjson summary "$summary_json" \
-        '{command:$command,mode:$mode,run_id:$run_id,status:$status,exit_code:$exit_code,summary:$summary,repos:{}}'
+        --argjson repos "$repos_json" \
+        "{command:\$command,mode:\$mode,run_id:\$run_id,status:\$status,exit_code:\$exit_code,summary:\$summary,repos:\$repos}"
 }
 
 #------------------------------------------------------------------------------
@@ -18495,6 +23754,25 @@ cmd_review() {
         return $?
     fi
 
+    # Validate --dashboard compatibility before auto-enabling non-interactive mode
+    if [[ "$REVIEW_DASHBOARD" == "true" ]]; then
+        if [[ "$REVIEW_DRY_RUN" == "true" ]]; then
+            log_error "Review --dashboard cannot be combined with --dry-run"
+            emit_command_refusal review conflicting_options 4
+            return 4
+        fi
+        if [[ "${CLI_NON_INTERACTIVE_EXPLICIT:-false}" == "true" || "$REVIEW_NON_INTERACTIVE" == "true" ]]; then
+            log_error "Review --dashboard cannot be combined with --non-interactive"
+            emit_command_refusal review conflicting_options 4
+            return 4
+        fi
+        if [[ ! -t 0 || ! -t 1 ]]; then
+            log_error "Review --dashboard requires an interactive terminal (TTY)"
+            emit_command_refusal review tty_required 3
+            return 3
+        fi
+    fi
+
     # Check prerequisites
     if ! check_review_prerequisites; then
         exit 3
@@ -18503,8 +23781,10 @@ cmd_review() {
     check_interactive_capability
 
     local resume_pending_repos=""
+    local resume_completed_repos=""
     local resume_run_id=""
     local repos_scanned=0
+    REVIEW_RESUME_COMPLETED_REPOS=""
 
     if [[ "$REVIEW_RESUME" == "true" ]]; then
         local checkpoint
@@ -18526,12 +23806,18 @@ cmd_review() {
 
             if [[ -n "$checkpoint_hash" ]]; then
                 local current_hash
-                current_hash=$(get_config_hash)
+                if ! current_hash=$(get_config_hash); then
+                    log_error "Cannot resume review with unreadable repository configuration"
+                    return 3
+                fi
                 if [[ "$current_hash" != "$checkpoint_hash" ]]; then
                     log_warn "Repository list has changed since checkpoint"
                 fi
             fi
 
+            resume_completed_repos=$(echo "$checkpoint" | jq -r '.completed_repos[]?' 2>/dev/null | tr '\n' ' ')
+            resume_completed_repos="${resume_completed_repos%" "}"
+            REVIEW_RESUME_COMPLETED_REPOS="$resume_completed_repos"
             resume_pending_repos=$(echo "$checkpoint" | jq -r '.pending_repos[]?' 2>/dev/null | tr '\n' ' ')
             resume_pending_repos="${resume_pending_repos%" "}"
             if [[ -n "$resume_pending_repos" ]]; then
@@ -18562,6 +23848,11 @@ cmd_review() {
     if [[ -n "$REVIEW_INVALIDATE_CACHE" ]]; then
         local -a invalidate_repos=()
         if [[ "$REVIEW_INVALIDATE_CACHE" == "all" ]]; then
+            local configured_repos
+            if ! configured_repos=$(get_all_repos); then
+                log_error "Cannot invalidate review caches with incomplete configuration"
+                return 3
+            fi
             while IFS= read -r spec; do
                 [[ -z "$spec" ]] && continue
                 # shellcheck disable=SC2034  # resolved_repo_id used by resolve_repo_spec
@@ -18570,11 +23861,11 @@ cmd_review() {
                         url branch custom_name local_path resolved_repo_id 2>/dev/null; then
                     invalidate_repos+=("$resolved_repo_id")
                 fi
-            done < <(get_all_repos)
+            done < <(printf '%s\n' "$configured_repos")
         else
             # Use IFS+read to safely split without glob expansion
             local -a tokens
-            IFS=' ' read -ra tokens <<< "$REVIEW_INVALIDATE_CACHE"
+            IFS=' ' run_with_input "$REVIEW_INVALIDATE_CACHE" read -ra tokens
             local token
             for token in "${tokens[@]}"; do
                 invalidate_repos+=("$token")
@@ -18608,6 +23899,12 @@ cmd_review() {
     # Apply mode does not require discovery or a driver.
     if [[ "$REVIEW_MODE" == "apply" ]]; then
         local apply_code=0
+        if [[ "$REVIEW_DASHBOARD" == "true" ]]; then
+            DASHBOARD_TICK_CALLBACK=""
+            run_dashboard "$run_id" "$review_start_epoch" || apply_code=$?
+            [[ "$apply_code" -eq 130 ]] && apply_code=5
+            finalize_review_exit "$apply_code"
+        fi
         cmd_review_apply
         apply_code=$?
         if [[ "$apply_code" -eq 0 ]]; then
@@ -18635,10 +23932,16 @@ cmd_review() {
     # Discovery phase
     log_step "Scanning repositories for open issues and PRs..."
     local -a work_items
-    discover_work_items work_items "$REVIEW_PRIORITY" "$REVIEW_MAX_REPOS" "$resume_pending_repos"
+    if ! discover_work_items work_items "$REVIEW_PRIORITY" "$REVIEW_MAX_REPOS" "$resume_pending_repos"; then
+        log_error "Review discovery failed; no complete backlog is available"
+        return 3
+    fi
 
     if [[ $repos_scanned -eq 0 ]]; then
-        repos_scanned=$(count_github_repos)
+        if ! repos_scanned=$(count_github_repos); then
+            log_error "Review repository count is incomplete"
+            return 3
+        fi
     fi
 
     if [[ ${#work_items[@]} -eq 0 ]]; then
@@ -18677,14 +23980,17 @@ cmd_review() {
     local -A pending_seen=()
     for item in "${work_items[@]}"; do
         local repo_id=""
-        IFS="|" read -r repo_id _ _ _ _ _ _ _ <<< "$item"
+        IFS="|" run_with_input "$item" read -r repo_id _ _ _ _ _ _ _
         if [[ -n "$repo_id" && -z "${pending_seen[$repo_id]:-}" ]]; then
             pending_seen["$repo_id"]=1
             pending_repos_list+="${repo_id} "
         fi
     done
     pending_repos_list="${pending_repos_list%" "}"
-    checkpoint_review_state "" "$pending_repos_list"
+    if ! checkpoint_review_state "$resume_completed_repos" "$pending_repos_list"; then
+        log_error "Review was not started because its checkpoint could not be saved"
+        return 3
+    fi
 
     # Run main orchestration loop (bd-l05s)
     log_info "Run ID: $run_id"
@@ -18693,7 +23999,31 @@ cmd_review() {
     log_info "Parallel: $REVIEW_PARALLEL"
 
     local orchestration_code=0
-    if ! run_review_orchestration "${work_items[@]}"; then
+    if [[ "$REVIEW_DASHBOARD" == "true" ]]; then
+        local init_rc=0 dash_rc=0 forced_code=0
+        review_orchestration_init "${work_items[@]}" || init_rc=$?
+        if [[ "$init_rc" -ne 0 ]]; then
+            orchestration_code="$init_rc"
+            log_error "Orchestration initialization failed with code $orchestration_code"
+        else
+            DASHBOARD_TICK_CALLBACK="review_orchestration_tick"
+            run_dashboard "$run_id" "$review_start_epoch" || dash_rc=$?
+            DASHBOARD_TICK_CALLBACK=""
+            if [[ "$dash_rc" -eq 130 ]]; then
+                forced_code=5
+            elif [[ "$dash_rc" -ne 0 ]]; then
+                forced_code="$dash_rc"
+            fi
+            if review_orchestration_finalize "$forced_code"; then
+                orchestration_code=0
+            else
+                orchestration_code=$?
+                log_error "Orchestration finished with code $orchestration_code"
+            fi
+        fi
+    elif run_review_orchestration "${work_items[@]}"; then
+        orchestration_code=0
+    else
         orchestration_code=$?
         log_error "Orchestration failed with code $orchestration_code"
     fi
@@ -18738,7 +24068,7 @@ resolve_review_apply_run_id() {
             return 1
         fi
 
-        run_id=$(echo "$checkpoint" | jq -r '.run_id // ""' 2>/dev/null || echo "")
+        run_id=$(echo "$checkpoint" | jq -r ".run_id // \"\"" 2>/dev/null || echo "")
         if [[ -z "$run_id" || "$run_id" == "null" ]]; then
             log_error "Checkpoint missing run_id (cannot --resume apply)"
             return 1
@@ -18754,22 +24084,41 @@ resolve_review_apply_run_id() {
         return 1
     fi
 
-    local best_run_id=""
-    local best_mtime=0
+    local best_run_id="" best_mtime=-1 best_has_mapping=0
+    local -a dirs=()
+    local d=""
+    while IFS= read -r d; do
+        [[ -n "$d" ]] && dirs+=("$d")
+    done < <(find "$base" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | LC_ALL=C sort)
 
-    local dir
-    for dir in "$base"/*; do
+    local idx=0 n_dirs=${#dirs[@]}
+    while (( idx < n_dirs )); do
+        local dir="${dirs[$idx]}"
+        idx=$((idx + 1))
         [[ -d "$dir" ]] || continue
 
-        local mtime
-        if stat --version 2>/dev/null | grep -q GNU; then
-            mtime=$(stat -c %Y "$dir" 2>/dev/null || echo 0)
+        local has_mapping=0
+        local target_path="$dir"
+        if [[ -f "$dir/mapping.json" ]]; then
+            has_mapping=1
+            target_path="$dir/mapping.json"
+        fi
+
+        local mtime=""
+        if declare -f get_file_mtime_epoch &>/dev/null; then
+            mtime=$(get_file_mtime_epoch "$target_path")
         else
-            mtime=$(stat -f %m "$dir" 2>/dev/null || echo 0)
+            mtime=$(stat -c %Y "$target_path" 2>/dev/null || echo "")
+            if [[ ! "$mtime" =~ ^[0-9]+$ ]]; then
+                mtime=$(stat -f %m "$target_path" 2>/dev/null || echo "0")
+            fi
         fi
         [[ "$mtime" =~ ^[0-9]+$ ]] || mtime=0
 
-        if (( mtime > best_mtime )); then
+        # Because dirs are sorted ascending by run_id, -ge breaks exact mtime ties deterministically
+        if [[ "$has_mapping" -gt "$best_has_mapping" ]] || \
+           { [[ "$has_mapping" -eq "$best_has_mapping" ]] && [[ "$mtime" -ge "$best_mtime" ]]; }; then
+            best_has_mapping="$has_mapping"
             best_mtime="$mtime"
             best_run_id="${dir##*/}"
         fi
@@ -18796,13 +24145,25 @@ resolve_review_apply_run_id() {
 #------------------------------------------------------------------------------
 cmd_review_apply() {
     local run_id="${REVIEW_RUN_ID:-}"
-    if [[ -z "$run_id" ]]; then
-        log_error "No run ID available for apply"
+    local apply_results='[]' processed_count=0 failed_count=0
+    emit_review_apply_result() {
+        [[ "${JSON_OUTPUT:-false}" == true ]] || return 0
+        local result_code="$1" reason="${2:-}" data_json error_json=null
+        [[ -n "$reason" ]] && error_json="\"$(json_escape "$reason")\""
+        data_json=$(printf '{"mode":"apply","run_id":"%s","dry_run":%s,"summary":{"total":%d,"succeeded":%d,"failed":%d},"results":%s,"error":%s}' \
+            "$(json_escape "$run_id")" "${REVIEW_DRY_RUN:-false}" "$processed_count" \
+            "$((processed_count - failed_count))" "$failed_count" "$apply_results" "$error_json")
+        emit_structured "$(build_json_envelope review "$data_json" "{\"exit_code\":$result_code}")"
+    }
+    if [[ ! "$run_id" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+        log_error "Missing or invalid run ID for apply"
+        emit_review_apply_result 4 invalid_run_id
         return 4
     fi
 
     if ! command -v jq &>/dev/null; then
         log_error "jq is required for review --apply"
+        emit_review_apply_result 3 missing_jq
         return 3
     fi
 
@@ -18813,32 +24174,57 @@ cmd_review_apply() {
     if [[ ! -f "$mapping_file" ]]; then
         log_error "No worktree mapping found for run: $run_id"
         log_error "Expected: $mapping_file"
+        emit_review_apply_result 4 missing_mapping
+        return 4
+    fi
+    local mapping_snapshot
+    if ! mapping_snapshot=$(cat "$mapping_file") ||
+       ! run_with_input "$mapping_snapshot" jq -e -s 'length == 1 and (.[0] | type == "object" and length > 0 and all(.[]; type == "object"))' >/dev/null 2>&1; then
+        log_error "Invalid or empty worktree mapping for run: $run_id"
+        emit_review_apply_result 4 invalid_mapping
         return 4
     fi
 
     log_step "Applying review plans for run: $run_id"
 
     local -a codes=()
+    local -a mapped_repos=()
     local repo_id
     while IFS= read -r repo_id; do
-        [[ -n "$repo_id" ]] || continue
+        [[ -n "$repo_id" ]] && mapped_repos+=("$repo_id")
+    done < <(run_with_input "$mapping_snapshot" jq -r 'keys[]')
 
-        local wt_path
-        wt_path=$(jq -r --arg repo "$repo_id" '.[$repo].worktree_path // ""' "$mapping_file" 2>/dev/null || echo "")
+    # Apply outside the read loop so confirmations read the operator's TTY,
+    # not the redirected stream of mapping keys.
+    for repo_id in "${mapped_repos[@]}"; do
+
+        local wt_path code=0 status row separator=""
+        wt_path=$(run_with_input "$mapping_snapshot" jq -r --arg repo "$repo_id" '.[$repo].worktree_path // ""') || wt_path=""
         if [[ -z "$wt_path" || ! -d "$wt_path" ]]; then
             log_error "Missing or invalid worktree path for $repo_id (mapping.json)"
-            codes+=("2")
-            continue
+            code=4
+        else
+            apply_review_plan_for_repo "$repo_id" "$wt_path"
+            code=$?
         fi
-
-        local code=0
-        apply_review_plan_for_repo "$repo_id" "$wt_path"
-        code=$?
         codes+=("$code")
-    done < <(jq -r 'keys[]' "$mapping_file" 2>/dev/null)
+        processed_count=$((processed_count + 1))
+        if [[ "$code" -eq 0 ]]; then
+            status=applied
+            [[ "${REVIEW_DRY_RUN:-false}" == true ]] && status=validated
+        else
+            status=failed
+            failed_count=$((failed_count + 1))
+        fi
+        row=$(printf '{"repo":"%s","worktree_path":"%s","status":"%s","exit_code":%d}' \
+            "$(json_escape "$repo_id")" "$(json_escape "$wt_path")" "$status" "$code")
+        [[ "$apply_results" != '[]' ]] && separator=,
+        apply_results="${apply_results%]}$separator$row]"
+    done
 
     local overall
     overall=$(aggregate_exit_code "${codes[@]}")
+    emit_review_apply_result "$overall"
     return "$overall"
 }
 
@@ -19016,10 +24402,28 @@ push_worktree_changes() {
         log_error "Invalid plan for $repo_id: $validation"
         return 1
     fi
+    if ! validate_review_identity "$repo_id" "$wt_path" "$plan_file" ||
+       ! ensure_review_approval "$repo_id" "$wt_path" "$plan_file"; then
+        return 1
+    fi
+    local approved_digest candidate_sha
+    approved_digest=$(review_plan_digest "$plan_file") || return 1
+    candidate_sha=$(git -C "$wt_path" rev-parse HEAD) || return 1
+    local original_base_ref original_mapping original_destinations
+    original_mapping=$(git -C "$wt_path" cat-file blob "refs/ru/review-mappings/${REVIEW_RUN_ID}/${repo_id//\//_}") || return 1
+    original_base_ref=$(run_with_input "$original_mapping" jq -r '.base_ref_full // empty') || return 1
+    original_destinations=$(run_with_input "$original_mapping" jq -ce '.origin_push_urls | reduce .[] as $url ([]; if index($url) != null then . else . + [$url] end) | select(length > 0)') || {
+        log_error "Original review has no publication destination for $repo_id"
+        return 1
+    }
+    if [[ "$original_base_ref" != refs/heads/* ]]; then
+        log_error "Code publication requires a branch base; the immutable review base remains unchanged for $repo_id"
+        return 1
+    fi
 
     local wt_branch base_ref
     wt_branch=$(jq -r '.git.branch // ""' "$plan_file" 2>/dev/null || echo "")
-    base_ref=$(jq -r '.git.base_ref // ""' "$plan_file" 2>/dev/null || echo "")
+    base_ref="${original_base_ref#refs/heads/}"
 
     if [[ -z "$wt_branch" ]]; then
         wt_branch=$(git -C "$wt_path" symbolic-ref --short HEAD 2>/dev/null || echo "")
@@ -19058,7 +24462,33 @@ push_worktree_changes() {
 
     log_step "Merging changes for $repo_id into $base_ref"
 
-    git -C "$main_repo" fetch --quiet 2>/dev/null || true
+    if ! git -C "$main_repo" fetch --quiet; then
+        log_error "Cannot fetch before review publication for $repo_id"
+        return 1
+    fi
+    if ! validate_review_identity "$repo_id" "$wt_path" "$plan_file" ||
+       [[ "$(review_plan_digest "$plan_file")" != "$approved_digest" ]] ||
+       ! ensure_review_approval "$repo_id" "$wt_path" "$plan_file"; then
+        log_error "Review candidate changed before publication for $repo_id"
+        return 1
+    fi
+
+    # Read every prepared receiver through the existing frozen transport. A
+    # named remote can otherwise change between the identity check and push.
+    local publication_tips='[]' destination receiver tip old_sha
+    while IFS= read -r -d '' destination; do
+        tip=$(run_commit_publication_transport "$main_repo" origin "$destination" inspect "$original_base_ref") || return 1
+        old_sha="${tip%%$'\t'*}"
+        if [[ -n "$old_sha" ]]; then
+            run_commit_publication_transport "$main_repo" origin "$destination" fetch "$original_base_ref" || return 1
+            if ! git -C "$main_repo" merge-base --is-ancestor "$old_sha" "$candidate_sha"; then
+                log_error "Review cannot fast-forward a prepared receiver for $repo_id"
+                return 1
+            fi
+        fi
+        scan_commit_publication "$main_repo" "$old_sha" "$candidate_sha" || return 1
+        publication_tips=$(run_with_input "$publication_tips" jq -c --arg url "$destination" --arg sha "$old_sha" '. + [{url:$url,sha:$sha}]') || return 1
+    done < <(run_with_input "$original_destinations" jq -j '.[] | ., "\u0000"')
 
     local original_branch
     original_branch=$(git -C "$main_repo" symbolic-ref --short HEAD 2>/dev/null || echo "")
@@ -19072,7 +24502,7 @@ push_worktree_changes() {
     safe_repo="${repo_id//\//_}"
     tmp_ref="refs/ru/tmp/worktree-${safe_repo}-$$"
 
-    if ! git -C "$main_repo" fetch --quiet "$wt_path" "+refs/heads/$wt_branch:$tmp_ref" 2>/dev/null; then
+    if ! git -C "$main_repo" fetch --quiet "$wt_path" "$candidate_sha:$tmp_ref" 2>/dev/null; then
         log_error "Failed to fetch worktree branch $wt_branch from $wt_path"
         [[ -n "$original_branch" ]] && git -C "$main_repo" checkout --quiet "$original_branch" 2>/dev/null || true
         return 1
@@ -19085,9 +24515,46 @@ push_worktree_changes() {
         return 1
     fi
 
-    local push_output
-    if ! push_output=$(git -C "$main_repo" push 2>&1); then
-        log_error "Push failed for $repo_id: $push_output"
+    if ! validate_review_identity "$repo_id" "$wt_path" "$plan_file" ||
+       [[ "$(review_plan_digest "$plan_file")" != "$approved_digest" ]] ||
+       ! ensure_review_approval "$repo_id" "$wt_path" "$plan_file"; then
+        log_error "Review identity changed before remote publication for $repo_id"
+        git -C "$main_repo" update-ref -d "$tmp_ref" 2>/dev/null || true
+        [[ -n "$original_branch" ]] && git -C "$main_repo" checkout --quiet "$original_branch" 2>/dev/null || true
+        return 1
+    fi
+    local push_output publication_code=0
+    while IFS= read -r receiver; do
+        destination=$(run_with_input "$receiver" jq -r '.url') || { publication_code=1; break; }
+        old_sha=$(run_with_input "$receiver" jq -r '.sha') || { publication_code=1; break; }
+        if ! tip=$(run_commit_publication_transport "$main_repo" origin "$destination" inspect "$original_base_ref") ||
+           [[ "${tip%%$'\t'*}" != "$old_sha" ]]; then
+            log_error "Prepared receiver changed after review checks for $repo_id"
+            publication_code=1
+            break
+        fi
+    done < <(run_with_input "$publication_tips" jq -c '.[]')
+    if [[ "$publication_code" == 0 ]]; then
+        while IFS= read -r receiver; do
+            destination=$(run_with_input "$receiver" jq -r '.url') || { publication_code=1; break; }
+            old_sha=$(run_with_input "$receiver" jq -r '.sha') || { publication_code=1; break; }
+            if ! validate_review_identity "$repo_id" "$wt_path" "$plan_file" ||
+               [[ "$(review_plan_digest "$plan_file")" != "$approved_digest" ]] ||
+               ! ensure_review_approval "$repo_id" "$wt_path" "$plan_file" ||
+               ! push_output=$(run_commit_publication_transport "$main_repo" origin "$destination" push "$original_base_ref" "$candidate_sha" "$old_sha" 2>&1); then
+                log_error "Push failed or review changed for $repo_id: ${push_output:-publication refused}"
+                publication_code=1
+                break
+            fi
+            if ! tip=$(run_commit_publication_transport "$main_repo" origin "$destination" inspect "$original_base_ref") ||
+               [[ "${tip%%$'\t'*}" != "$candidate_sha" ]]; then
+                log_error "Prepared receiver does not contain the reviewed candidate for $repo_id"
+                publication_code=1
+                break
+            fi
+        done < <(run_with_input "$publication_tips" jq -c '.[]')
+    fi
+    if [[ "$publication_code" != 0 ]]; then
         git -C "$main_repo" update-ref -d "$tmp_ref" 2>/dev/null || true
         [[ -n "$original_branch" ]] && git -C "$main_repo" checkout --quiet "$original_branch" 2>/dev/null || true
         return 1
@@ -19107,6 +24574,164 @@ push_worktree_changes() {
     fi
 
     return 0
+}
+
+#------------------------------------------------------------------------------
+# validate_review_identity: Bind an apply plan to the saved run and real Git state.
+# Schema validation alone cannot establish that an artifact describes this repo.
+validate_review_identity() {
+    local repo_id="$1" wt_path="$2" plan_file="$3"
+    local run_dir mapping wt_real main_real configured_real spec
+    run_dir=$(get_worktrees_dir)
+    if ! run_dir=$(cd "$run_dir" && pwd -P) ||
+       ! wt_real=$(cd "$wt_path" && pwd -P) ||
+       [[ "$wt_real" != "$run_dir/${repo_id//\//_}" ]]; then
+        log_error "Worktree is outside the selected review run for $repo_id"
+        return 1
+    fi
+    if ! mapping=$(jq -ceS --arg repo "$repo_id" '.[$repo] | select(type == "object")' "$run_dir/mapping.json" 2>/dev/null); then
+        log_error "Missing review identity mapping for $repo_id"
+        return 1
+    fi
+    if ! main_real=$(get_main_repo_path_from_worktree "$wt_real") ||
+       ! main_real=$(cd "$main_real" && pwd -P) || [[ "$main_real" == "$wt_real" ]]; then
+        log_error "Review path is not an isolated Git worktree for $repo_id"
+        return 1
+    fi
+    local url branch custom_name local_path resolved_repo_id
+    if ! spec=$(find_repo_spec_for_repo_id "$repo_id") ||
+       ! resolve_repo_spec "$spec" "$PROJECTS_DIR" "$LAYOUT" url branch custom_name local_path resolved_repo_id ||
+       ! configured_real=$(cd "$local_path" && pwd -P) || [[ "$configured_real" != "$main_real" ]]; then
+        log_error "Worktree does not belong to the configured repository $repo_id"
+        return 1
+    fi
+    local original_mapping anchor_ref
+    anchor_ref="refs/ru/review-mappings/${REVIEW_RUN_ID}/${repo_id//\//_}"
+    if ! original_mapping=$(git -C "$main_real" cat-file blob "$anchor_ref" 2>/dev/null) ||
+       [[ "$original_mapping" != "$mapping" ]]; then
+        log_error "Review mapping changed from its original preparation snapshot for $repo_id"
+        return 1
+    fi
+    local origin_push_urls='[]' push_urls
+    if git -C "$main_real" config --get remote.origin.url >/dev/null; then
+        push_urls=$(git -C "$main_real" remote get-url --push --all origin) || return 1
+        origin_push_urls=$(printf '%s\n' "$push_urls" | jq -Rsc 'split("\n") | map(select(length > 0))') || return 1
+    fi
+    if [[ "$origin_push_urls" != "$(run_with_input "$mapping" jq -c '.origin_push_urls')" ]]; then
+        log_error "Publication targets changed since review preparation for $repo_id"
+        return 1
+    fi
+    local wt_branch base_ref base_ref_full base_sha head_sha main_sha actual_commits
+    wt_branch=$(git -C "$wt_real" symbolic-ref --short HEAD 2>/dev/null) || return 1
+    base_ref=$(run_with_input "$mapping" jq -r '.base_ref // empty')
+    base_ref_full=$(run_with_input "$mapping" jq -r '.base_ref_full // empty')
+    base_sha=$(run_with_input "$mapping" jq -r '.base_sha // empty')
+    if [[ ! "$base_sha" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] ||
+       { [[ "$base_ref_full" != "$base_sha" ]] &&
+         { ! git check-ref-format "$base_ref_full" >/dev/null 2>&1 ||
+           [[ "$base_ref_full" != refs/heads/* && "$base_ref_full" != refs/tags/* ]]; }; } ||
+       ! git -C "$wt_real" cat-file -e "${base_sha}^{commit}" 2>/dev/null ||
+       [[ "$(git -C "$wt_real" rev-parse "${base_sha}^{commit}" 2>/dev/null)" != "$base_sha" ]] ||
+       ! git -C "$wt_real" merge-base --is-ancestor "$base_sha" HEAD; then
+        log_error "Invalid or stale review base for $repo_id"
+        return 1
+    fi
+    head_sha=$(git -C "$wt_real" rev-parse HEAD) || return 1
+    main_sha=$(git -C "$main_real" rev-parse --verify "${base_ref_full}^{commit}" 2>/dev/null) || return 1
+    if [[ "$main_sha" != "$base_sha" && ( "$base_ref_full" != refs/heads/* || "$main_sha" != "$head_sha" ) ]]; then
+        log_error "Base ref changed since review preparation for $repo_id"
+        return 1
+    fi
+    actual_commits=$(git -C "$wt_real" rev-list --reverse --topo-order "$base_sha..$head_sha") || return 1
+    actual_commits=$(printf '%s\n' "$actual_commits" | jq -Rsc 'split("\n") | map(select(length > 0))') || return 1
+    if ! jq -e --argjson mapping "$mapping" --arg repo "$repo_id" \
+        --arg run "${REVIEW_RUN_ID:-}" --arg path "$wt_real" --arg main "$main_real" \
+        --arg branch "$wt_branch" --arg base "$base_ref" --arg sha "$base_sha" \
+        --argjson commits "$actual_commits" '
+        $mapping.repo == $repo and $mapping.run_id == $run and
+        $mapping.worktree_path == $path and $mapping.main_repo_path == $main and
+        $mapping.branch == $branch and
+        .repo == $repo and .run_id == $run and .worktree_path == $path and
+        ((.git // {}) as $git |
+            (if ($commits | length) > 0 then
+                $git.branch == $branch and $git.base_ref == $base and $git.base_sha == $sha
+             else
+                (if $git | has("branch") then $git.branch == $branch else true end) and
+                (if $git | has("base_ref") then $git.base_ref == $base else true end) and
+                (if $git | has("base_sha") then $git.base_sha == $sha else true end)
+             end) and ([($git.commits // [])[].sha] == $commits))
+    ' "$plan_file" >/dev/null 2>&1; then
+        log_error "Review plan identity or candidate commits do not match $repo_id"
+        return 1
+    fi
+    if repo_is_dirty_excluding_ru "$wt_real"; then
+        log_error "Candidate has uncommitted changes for $repo_id"
+        return 1
+    fi
+    return 0
+}
+
+# Gate reports are recomputed by ru; every agent-controlled field remains bound.
+review_plan_digest() {
+    local plan_file="$1" content result
+    content=$(jq -cS 'del(.git.tests, .git.lint, .git.secrets, .git.quality_gates_ok, .git.quality_gates_warning) |
+        if .git == {} then del(.git) else . end' "$plan_file") || return 1
+    if command -v sha256sum >/dev/null 2>&1; then
+        result=$(printf '%s' "$content" | sha256sum) || return 1
+    elif command -v shasum >/dev/null 2>&1; then
+        result=$(printf '%s' "$content" | shasum -a 256) || return 1
+    else
+        log_error "Review approval requires sha256sum or shasum"
+        return 1
+    fi
+    printf '%s\n' "${result%% *}"
+}
+
+# Approval is a durable local decision about this exact plan and HEAD. --push
+# requests publication but does not grant approval. Unattended runs never prompt.
+ensure_review_approval() {
+    local repo_id="$1" wt_path="$2" plan_file="$3"
+    local policy digest head_sha approval_file
+    if ! policy=$(load_policy_for_repo "$repo_id"); then
+        log_error "Invalid review policy for $repo_id"
+        return 1
+    fi
+    [[ "$(run_with_input "$policy" jq -r '.require_approval')" == "false" ]] && return 0
+    digest=$(review_plan_digest "$plan_file") || return 1
+    head_sha=$(git -C "$wt_path" rev-parse HEAD) || return 1
+    approval_file="$wt_path/.ru/review-approval.json"
+    if jq -e -s --arg digest "$digest" --arg head "$head_sha" --arg repo "$repo_id" \
+        --arg run "${REVIEW_RUN_ID:-}" '
+        length == 1 and (.[0] | .schema_version == 1 and .approved == true and
+            .plan_digest == $digest and .candidate_head == $head and
+            .repo == $repo and .run_id == $run and
+            (.approved_at | type == "string" and length > 0))
+    ' "$approval_file" >/dev/null 2>&1; then
+        return 0
+    fi
+    if [[ "${REVIEW_NON_INTERACTIVE:-false}" == "true" || "${NON_INTERACTIVE:-false}" == "true" ]] || ! can_prompt; then
+        log_error "Explicit approval required for this exact plan and candidate: $repo_id"
+        log_error "Review and approve with interactive 'ru review --apply', or set REVIEW_REQUIRE_APPROVAL=false in an applicable policy"
+        return 1
+    fi
+    summarize_review_plan "$plan_file" >&2 || return 1
+    log_info "Exact reviewed plan (gate reports will be recomputed):"
+    jq -S 'del(.git.tests, .git.lint, .git.secrets, .git.quality_gates_ok, .git.quality_gates_warning)' "$plan_file" >&2 || return 1
+    if ! gum_confirm "Approve this plan for $repo_id at $head_sha?" false; then
+        log_error "Review plan approval declined for $repo_id"
+        return 1
+    fi
+    # A concurrent edit during the prompt must not acquire approval accidentally.
+    if [[ "$(review_plan_digest "$plan_file")" != "$digest" || "$(git -C "$wt_path" rev-parse HEAD)" != "$head_sha" ]]; then
+        log_error "Review candidate changed while awaiting approval for $repo_id"
+        return 1
+    fi
+    local approval_tmp
+    approval_tmp=$(mktemp "$wt_path/.ru/review-approval.XXXXXX") || return 1
+    jq -n --arg digest "$digest" --arg head "$head_sha" --arg repo "$repo_id" \
+        --arg run "${REVIEW_RUN_ID:-}" --arg now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        '{schema_version:1,approved:true,plan_digest:$digest,candidate_head:$head,repo:$repo,run_id:$run,approved_at:$now}' > "$approval_tmp" &&
+        mv "$approval_tmp" "$approval_file"
 }
 
 #------------------------------------------------------------------------------
@@ -19132,6 +24757,27 @@ apply_review_plan_for_repo() {
         return "$(review_exit_code_for_error invalid_flag)"
     fi
 
+    if ! validate_review_identity "$repo_id" "$wt_path" "$plan_file"; then
+        return "$(review_exit_code_for_error invalid_flag)"
+    fi
+    if jq -e 'any(.gh_actions[]?; .op == "merge" or (.op == "label" and (.target | startswith("pr#"))))' "$plan_file" >/dev/null; then
+        log_error "Review application policy forbids merges and supports labels only on issues: $repo_id"
+        return "$(review_exit_code_for_error quality_gate_failed)"
+    fi
+    if [[ "${REVIEW_DRY_RUN:-false}" == "true" ]]; then
+        log_info "[dry-run] Validated review candidate for $repo_id; no gates, publication, or actions executed"
+        return 0
+    fi
+    if ! ensure_review_approval "$repo_id" "$wt_path" "$plan_file"; then
+        return "$(review_exit_code_for_error quality_gate_failed)"
+    fi
+    if ! jq -e 'all(.questions[]?; .answered == true)' "$plan_file" >/dev/null; then
+        log_error "Unanswered questions prevent application for $repo_id"
+        return "$(review_exit_code_for_error quality_gate_failed)"
+    fi
+    local approved_digest
+    approved_digest=$(review_plan_digest "$plan_file") || return 4
+
     local commits_count
     commits_count=$(jq -r '.git.commits // [] | length' "$plan_file" 2>/dev/null || echo "0")
     [[ "$commits_count" =~ ^[0-9]+$ ]] || commits_count=0
@@ -19139,9 +24785,19 @@ apply_review_plan_for_repo() {
     local gates_json gates_rc
     gates_json=$(run_quality_gates "$wt_path" "$plan_file")
     gates_rc=$?
-    update_plan_with_gates "$plan_file" "$gates_json" || true
+    if ! update_plan_with_gates "$plan_file" "$gates_json"; then
+        log_error "Failed to record review gate results for $repo_id"
+        return "$(review_exit_code_for_error quality_gate_failed)"
+    fi
 
     if [[ $gates_rc -ne 0 ]]; then
+        return "$(review_exit_code_for_error quality_gate_failed)"
+    fi
+
+    if ! validate_review_identity "$repo_id" "$wt_path" "$plan_file" ||
+       [[ "$(review_plan_digest "$plan_file")" != "$approved_digest" ]] ||
+       ! ensure_review_approval "$repo_id" "$wt_path" "$plan_file"; then
+        log_error "Review plan changed during quality gates for $repo_id"
         return "$(review_exit_code_for_error quality_gate_failed)"
     fi
 
@@ -19171,7 +24827,12 @@ apply_review_plan_for_repo() {
         if [[ "$commits_count" -gt 0 && "$pushed" != "true" ]]; then
             log_warn "Skipping gh_actions for $repo_id (code changes not pushed)"
         else
-            if ! execute_gh_actions "$repo_id" "$plan_file"; then
+            if ! validate_review_identity "$repo_id" "$wt_path" "$plan_file" ||
+               [[ "$(review_plan_digest "$plan_file")" != "$approved_digest" ]] ||
+               ! ensure_review_approval "$repo_id" "$wt_path" "$plan_file"; then
+                return "$(review_exit_code_for_error quality_gate_failed)"
+            fi
+            if ! execute_gh_actions "$repo_id" "$plan_file" "$approved_digest" "$wt_path"; then
                 return "$(review_exit_code_for_error session_failed)"
             fi
         fi
@@ -19206,37 +24867,52 @@ validate_review_plan() {
         return 1
     fi
 
-    # Must be valid JSON
-    if ! jq empty "$plan_file" 2>/dev/null; then
+    # Exactly one JSON object is required; jq empty also accepts an empty file
+    # and a stream of multiple objects.
+    if ! jq -e -s 'length == 1 and (.[0] | type == "object")' "$plan_file" >/dev/null 2>&1; then
         echo "Invalid JSON syntax"
         return 1
     fi
 
-    # Required top-level fields: schema_version, repo, items
-    if ! jq -e '.schema_version and .repo and .items' "$plan_file" >/dev/null 2>&1; then
-        echo "Missing required fields: schema_version, repo, or items"
+    if ! jq -e '
+        def text: type == "string" and test("\\S");
+        has("schema_version") and (.run_id | text) and
+        (.repo | type == "string" and test("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")) and
+        (.worktree_path | type == "string" and startswith("/")) and
+        (.items | type == "array") and
+        (.metadata | type == "object") and
+        (.metadata.started_at | text) and (.metadata.completed_at | text) and
+        (.metadata.model | text) and (.metadata.driver | IN("local", "ntm")) and
+        (if .metadata | has("duration_seconds") then
+            (.metadata.duration_seconds | type == "number" and . >= 0 and . == floor) else true end) and
+        (if .metadata | has("context_usage_percent") then
+            (.metadata.context_usage_percent | type == "number" and . >= 0 and . <= 100) else true end)
+    ' "$plan_file" >/dev/null 2>&1; then
+        echo "Missing required fields or invalid types: run_id, repo, worktree_path, items, or metadata"
         return 1
     fi
 
     # Schema version check
     local version
     version=$(jq -r '.schema_version' "$plan_file")
-    if [[ "$version" != "1" ]]; then
+    if ! jq -e '.schema_version | type == "number" and . == 1' "$plan_file" >/dev/null 2>&1; then
         echo "Unsupported schema version: $version (expected: 1)"
         return 1
     fi
 
-    # Items array validation
-    local items_count
-    items_count=$(jq '.items | length' "$plan_file")
-    if [[ "$items_count" -lt 0 ]]; then
-        echo "Invalid items array"
-        return 1
-    fi
-
-    # Items must have required fields: type, number, decision
-    if ! jq -e '.items | if length == 0 then true else all(.type and .number and .decision) end' "$plan_file" >/dev/null 2>&1; then
-        echo "Items missing required fields: type, number, or decision"
+    if ! jq -e '
+        def text: type == "string" and test("\\S");
+        .items | all(
+            type == "object" and (.type | text) and (.decision | text) and
+            (.number | type == "number" and . > 0 and . == floor) and
+            (.title | text) and (.priority | text) and
+            (if has("notes") then (.notes | type == "string") else true end) and
+            (if has("risk_level") then (.risk_level | type == "string") else true end) and
+            (if has("files_changed") then (.files_changed | type == "array" and all(text)) else true end) and
+            (if has("lines_changed") then (.lines_changed | type == "number" and . == floor) else true end)
+        )
+    ' "$plan_file" >/dev/null 2>&1; then
+        echo "Items missing required fields or invalid types: type, number, title, priority, or decision"
         return 1
     fi
 
@@ -19257,9 +24933,9 @@ validate_review_plan() {
     fi
 
     # Validate gh_actions if present
-    if jq -e '.gh_actions' "$plan_file" >/dev/null 2>&1; then
+    if jq -e 'has("gh_actions")' "$plan_file" >/dev/null 2>&1; then
         # gh_actions must have op and target fields
-        if ! jq -e '.gh_actions | if length == 0 then true else all(.op and .target) end' "$plan_file" >/dev/null 2>&1; then
+        if ! jq -e '.gh_actions | type == "array" and all(type == "object" and (.op | type == "string") and (.target | type == "string"))' "$plan_file" >/dev/null 2>&1; then
             echo "gh_actions missing required fields: op or target"
             return 1
         fi
@@ -19274,20 +24950,60 @@ validate_review_plan() {
 
         # Validate target format (must be issue#N or pr#N)
         local invalid_targets
-        invalid_targets=$(jq -r '.gh_actions[] | select(.target | test("^(issue|pr)#[0-9]+$") | not) | .target' "$plan_file" 2>/dev/null)
+        invalid_targets=$(jq -r '.gh_actions[] | select(.target | test("^(issue|pr)#[1-9][0-9]*$") | not) | .target' "$plan_file" 2>/dev/null)
         if [[ -n "$invalid_targets" ]]; then
             echo "Invalid gh_action target format: $invalid_targets (expected: issue#N or pr#N)"
+            return 1
+        fi
+
+        if ! jq -e '
+            def text: type == "string" and test("\\S");
+            .gh_actions | all(
+                if .op == "comment" then (.body | text)
+                elif .op == "close" then (.reason | text) and
+                    (if .target | startswith("issue#") then (.reason | IN("completed", "not_planned", "not planned")) else true end)
+                elif .op == "label" then (.labels | type == "array" and length > 0 and all(text))
+                else true end
+            )
+        ' "$plan_file" >/dev/null 2>&1; then
+            echo "Invalid gh_action payload: comment body, close reason, or labels required"
             return 1
         fi
     fi
 
     # Validate questions if present
-    if jq -e '.questions' "$plan_file" >/dev/null 2>&1; then
+    if jq -e 'has("questions")' "$plan_file" >/dev/null 2>&1; then
         # Questions must have id, prompt, and answered fields
-        if ! jq -e '.questions | if length == 0 then true else all(.id and .prompt and (.answered != null)) end' "$plan_file" >/dev/null 2>&1; then
+        if ! jq -e '
+            def text: type == "string" and test("\\S");
+            .questions | type == "array" and all(
+                type == "object" and (.id | text) and (.prompt | text) and
+                (.answered | type == "boolean") and
+                (if has("answer") then (.answer | type == "string") else true end) and
+                (if has("answered_at") then (.answered_at | type == "string") else true end) and
+                (if has("options") then (.options | type == "array") else true end) and
+                (if has("recommended") then (.recommended | type == "string") else true end) and
+                (if .answered then (.answer | text) and (.answered_at | text) else true end)
+            ) and ([.[].id] | length == (unique | length))
+        ' "$plan_file" >/dev/null 2>&1; then
             echo "Questions missing required fields: id, prompt, or answered"
             return 1
         fi
+    fi
+
+    if ! jq -e '
+        def text: type == "string" and test("\\S");
+        if has("git") then .git | type == "object" and
+            (if has("branch") then (.branch | text) else true end) and
+            (if has("base_ref") then (.base_ref | text) else true end) and
+            (if has("commits") then (.commits | type == "array" and all(type == "object" and
+                (.sha | text) and
+                (if has("subject") then (.subject | text) else true end) and
+                (if has("message") then (.message | text) else true end))) else true end)
+        else true end
+    ' "$plan_file" >/dev/null 2>&1; then
+        echo "Invalid git fields: branch, base_ref, or commits"
+        return 1
     fi
 
     echo "Valid"
@@ -19401,8 +25117,7 @@ get_review_plan_json_summary() {
 
 # Generate the "digest" prompt (writes/updates .ru/repo-digest.md)
 generate_digest_prompt() {
-  cat <<'EOF'
-First read ALL of AGENTS.md and README.md carefully.
+  printf '%s\n' 'First read ALL of AGENTS.md and README.md carefully.
 
 If a prior digest exists at `.ru/repo-digest.md`, read it first, then update it based on changes since the last review:
   - inspect `git log` since the last digest timestamp
@@ -19413,8 +25128,7 @@ If no digest exists, create a comprehensive digest covering:
   - key files/modules and their roles
   - conventions, quality gates, and how to run tests
 
-Write the updated digest to `.ru/repo-digest.md`.
-EOF
+Write the updated digest to `.ru/repo-digest.md`.'
 }
 
 # Generate the "review work items" prompt (must write .ru/review-plan.json)
@@ -19424,6 +25138,11 @@ generate_review_prompt() {
   local worktree_path="$2"
   local run_id="$3"
   local work_items_json="$4"
+  local mapping_file base_ref base_sha wt_branch
+  mapping_file="$(get_worktrees_dir)/mapping.json"
+  base_ref=$(jq -r --arg repo "$repo_name" '.[$repo].base_ref // empty' "$mapping_file" 2>/dev/null) || return 1
+  base_sha=$(jq -r --arg repo "$repo_name" '.[$repo].base_sha // empty' "$mapping_file" 2>/dev/null) || return 1
+  wt_branch=$(git -C "$worktree_path" symbolic-ref --short HEAD 2>/dev/null) || return 1
 
   # NOTE: Avoid unquoted heredocs here so any backticks/$() inside $work_items_json
   # cannot trigger command substitution during prompt generation.
@@ -19462,6 +25181,12 @@ generate_review_prompt() {
     "  - run_id: \"$run_id\"" \
     "  - repo: \"$repo_name\"" \
     "  - worktree_path: \"$worktree_path\"" \
+    "  - git.branch: \"$wt_branch\"" \
+    "  - git.base_ref: \"$base_ref\"" \
+    "  - git.base_sha: \"$base_sha\"" \
+    "  - git.commits: every candidate commit as an object with full sha and subject, in reverse topological order from base_sha to HEAD (empty array if none)" \
+    "  - items: array of type (issue/pr), positive integer number, title, priority, and decision (fix/skip/needs-info/closed)" \
+    "  - metadata.started_at and metadata.completed_at: ISO-8601 timestamps" \
     "  - metadata.model: your model id" \
     "  - metadata.driver: \"ntm\" or \"local\"" \
     "" \
@@ -19516,8 +25241,7 @@ init_review_policies() {
     fi
 
     # Create example policy file
-    cat > "$policy_dir/_default.example" << 'EOF'
-# Default Review Policy Configuration
+    printf '%s\n' '# Default Review Policy Configuration
 # Copy to _default (no extension) to activate
 # Or create repo-specific files: github.com_owner_repo
 
@@ -19544,7 +25268,10 @@ init_review_policies() {
 
 # Custom lint command (overrides auto-detection)
 # LINT_COMMAND=""
-EOF
+
+# Refuse application when the corresponding runner is absent
+# REQUIRE_TESTS=false
+# REQUIRE_LINT=false' > "$policy_dir/_default.example"
 
     [[ "$quiet" != "quiet" ]] && log_info "Created policy directory with example: $policy_dir"
     return 0
@@ -19594,7 +25321,7 @@ validate_policy_file() {
                     errors+=("Line $line_num: BASE_PRIORITY must be an integer: $value")
                 fi
                 ;;
-            REVIEW_ALLOW_PUSH|REVIEW_REQUIRE_APPROVAL)
+            REVIEW_ALLOW_PUSH|REVIEW_REQUIRE_APPROVAL|REQUIRE_TESTS|REQUIRE_LINT)
                 if [[ ! "$value" =~ ^(true|false)$ ]]; then
                     errors+=("Line $line_num: $key must be true or false: $value")
                 fi
@@ -19659,6 +25386,8 @@ load_policy_for_repo() {
     local skip_patterns=""
     local test_command=""
     local lint_command=""
+    local require_tests="false"
+    local require_lint="false"
     local policies_loaded=()
 
     # Helper to load a policy file
@@ -19692,6 +25421,8 @@ load_policy_for_repo() {
                 SKIP_PATTERNS) skip_patterns="$value" ;;
                 TEST_COMMAND) test_command="$value" ;;
                 LINT_COMMAND) lint_command="$value" ;;
+                REQUIRE_TESTS) require_tests="$value" ;;
+                REQUIRE_LINT) require_lint="$value" ;;
             esac
         done < "$file"
     }
@@ -19736,8 +25467,13 @@ load_policy_for_repo() {
         --arg skip_patterns "$skip_patterns" \
         --arg test_cmd "$test_command" \
         --arg lint_cmd "$lint_command" \
+        --arg require_tests "$require_tests" \
+        --arg require_lint "$require_lint" \
         --arg policies_loaded "$(IFS=,; echo "${policies_loaded[*]}")" \
-        '{
+        'if (($require_tests == "true" or $require_tests == "false") and
+             ($require_lint == "true" or $require_lint == "false") and
+             ($allow_push == "true" or $allow_push == "false") and
+             ($require_approval == "true" or $require_approval == "false")) then {
             base_priority: ($base_priority | tonumber),
             label_priority_boost: $label_boost,
             allow_push: ($allow_push == "true"),
@@ -19746,8 +25482,10 @@ load_policy_for_repo() {
             skip_patterns: $skip_patterns,
             test_command: $test_cmd,
             lint_command: $lint_cmd,
+            require_tests: ($require_tests == "true"),
+            require_lint: ($require_lint == "true"),
             policies_loaded: ($policies_loaded | split(",") | map(select(. != "")))
-        }'
+        } else error("REVIEW_ALLOW_PUSH, REVIEW_REQUIRE_APPROVAL, REQUIRE_TESTS and REQUIRE_LINT must be true or false") end'
 }
 
 #------------------------------------------------------------------------------
@@ -19849,7 +25587,8 @@ apply_policy_priority_boost() {
     if [[ -n "$label_boost_str" && -n "$labels" ]]; then
         # Parse label boosts into associative array
         local -A label_boosts
-        IFS=',' read -ra boost_pairs <<< "$label_boost_str"
+        local -a boost_pairs label_array
+        IFS=',' run_with_input "$label_boost_str" read -ra boost_pairs
         for pair in "${boost_pairs[@]}"; do
             local label="${pair%%=*}"
             local boost="${pair#*=}"
@@ -19857,7 +25596,7 @@ apply_policy_priority_boost() {
         done
 
         # Apply boosts for matching labels
-        IFS=',' read -ra label_array <<< "$labels"
+        IFS=',' run_with_input "$labels" read -ra label_array
         for label in "${label_array[@]}"; do
             label=$(echo "$label" | tr -d ' ')
             if [[ -n "${label_boosts[$label]:-}" ]]; then
@@ -19964,7 +25703,7 @@ get_fork_status() {
         printf '0\t0\tunknown\tfalse\n'
         return 1
     fi
-    read -r ahead behind <<< "$output"
+    run_with_input "$output" read -r ahead behind
 
     # Determine status
     local status
@@ -20106,9 +25845,11 @@ _fork_matches_pattern() {
 # cmd_fork_status: Show fork sync status relative to upstream
 #------------------------------------------------------------------------------
 cmd_fork_status() {
+    local empty_json='{"total":0,"checked":0,"skipped":0,"synced":0,"behind":0,"diverged":0,"polluted":0,"repos":[]}'
     # Ensure config exists
     if [[ ! -d "$RU_CONFIG_DIR" ]]; then
         log_info "No configuration found. Run: ru init"
+        [[ "$JSON_OUTPUT" != true ]] || emit_structured "$(build_json_envelope fork-status "$empty_json" '{"exit_code":0}')"
         exit 0
     fi
 
@@ -20117,14 +25858,21 @@ cmd_fork_status() {
     _fork_parse_args upstream_remote repos_pattern do_fetch do_push no_rescue do_reset do_force strategy
 
     # Load all repos from config
+    local configured_repos
+    if ! configured_repos=$(get_all_repos); then
+        log_error "Could not read configured repositories; fork status is incomplete"
+        [[ "$JSON_OUTPUT" != true ]] || emit_structured "$(build_json_envelope fork-status '{"error":{"reason":"config_read_failed"}}' '{"exit_code":3}')"
+        return 3
+    fi
     local repos=()
     while IFS= read -r line; do
         [[ -n "$line" ]] && repos+=("$line")
-    done < <(get_all_repos)
+    done < <(printf '%s\n' "$configured_repos")
 
     local total=${#repos[@]}
     if [[ "$total" -eq 0 ]]; then
         log_info "No repositories configured."
+        [[ "$JSON_OUTPUT" != true ]] || emit_structured "$(build_json_envelope fork-status "$empty_json" '{"exit_code":0}')"
         exit 0
     fi
 
@@ -20173,7 +25921,7 @@ cmd_fork_status() {
             # Get status
             local status_line ahead behind fork_status has_changes
             status_line=$(get_fork_status "$local_path" "$upstream_remote" "$up_branch")
-            IFS=$'\t' read -r ahead behind fork_status has_changes <<< "$status_line"
+            IFS=$'\t' run_with_input "$status_line" read -r ahead behind fork_status has_changes
 
             # Detect pollution
             local polluted="false"
@@ -20203,7 +25951,7 @@ cmd_fork_status() {
         local data_json
         data_json="$(printf '{"total":%d,"checked":%d,"skipped":%d,"synced":%d,"behind":%d,"diverged":%d,"polluted":%d,"repos":%s}' \
             "$total" "$checked" "$skipped" "$synced" "$behind_count" "$diverged_count" "$polluted_count" "$repos_json")"
-        emit_structured "$(build_json_envelope "fork-status" "$data_json")"
+        emit_structured "$(build_json_envelope "fork-status" "$data_json" '{"exit_code":0}')"
     else
         # Human-readable output
         log_info "Fork Status ($total repos, upstream remote: $upstream_remote)"
@@ -20256,7 +26004,7 @@ cmd_fork_status() {
 
             local status_line ahead behind fork_status has_changes
             status_line=$(get_fork_status "$local_path" "$upstream_remote" "$up_branch")
-            IFS=$'\t' read -r ahead behind fork_status has_changes <<< "$status_line"
+            IFS=$'\t' run_with_input "$status_line" read -r ahead behind fork_status has_changes
 
             local polluted="false"
             if detect_main_pollution "$local_path" "$upstream_remote" "$up_branch"; then
@@ -20294,23 +26042,52 @@ cmd_fork_status() {
 #------------------------------------------------------------------------------
 # cmd_fork_sync: Sync fork default branch with upstream
 #------------------------------------------------------------------------------
+# Print fork-sync's JSON result: its counts and every repository it recorded.
+# Args: exit_code total checked synced skipped failed [strategy] [upstream_remote]
+emit_fork_sync_json() {
+    [[ "$JSON_OUTPUT" == true ]] || return 0
+    local exit_code="$1" total="$2" checked="$3" synced="$4" skipped="$5" failed="$6"
+    local strategy="${7:-}" upstream="${8:-}" repos_json="[" line first=true dry_run=false
+    [[ "$DRY_RUN" == true ]] && dry_run=true
+    if [[ -n "${RESULTS_FILE:-}" && -f "$RESULTS_FILE" ]]; then
+        while IFS= read -r line; do
+            [[ "$line" == *'"action":"fork-sync"'* ]] || continue
+            [[ "$first" == true ]] || repos_json+=","
+            repos_json+="$line"
+            first=false
+        done < "$RESULTS_FILE"
+    fi
+    repos_json+="]"
+    emit_structured "$(build_json_envelope fork-sync "$(printf '{"total":%d,"checked":%d,"synced":%d,"skipped":%d,"failed":%d,"dry_run":%s,"strategy":"%s","upstream_remote":"%s","repos":%s}' \
+        "$total" "$checked" "$synced" "$skipped" "$failed" "$dry_run" "$(json_escape "$strategy")" "$(json_escape "$upstream")" "$repos_json")" \
+        "$(printf '{"exit_code":%d}' "$exit_code")")"
+}
+
 cmd_fork_sync() {
     if [[ ! -d "$RU_CONFIG_DIR" ]]; then
         log_info "No configuration found. Run: ru init"
+        emit_fork_sync_json 0 0 0 0 0 0
         exit 0
     fi
 
     local upstream_remote repos_pattern do_fetch do_push no_rescue do_reset do_force strategy
     _fork_parse_args upstream_remote repos_pattern do_fetch do_push no_rescue do_reset do_force strategy
 
+    local configured_repos
+    if ! configured_repos=$(get_all_repos); then
+        log_error "Could not read configured repositories; fork sync was not started"
+        [[ "$JSON_OUTPUT" != true ]] || emit_structured "$(build_json_envelope fork-sync '{"error":{"reason":"config_read_failed"}}' '{"exit_code":3}')"
+        return 3
+    fi
     local repos=()
     while IFS= read -r line; do
         [[ -n "$line" ]] && repos+=("$line")
-    done < <(get_all_repos)
+    done < <(printf '%s\n' "$configured_repos")
 
     local total=${#repos[@]}
     if [[ "$total" -eq 0 ]]; then
         log_info "No repositories configured."
+        emit_fork_sync_json 0 0 0 0 0 0 "$strategy" "$upstream_remote"
         exit 0
     fi
 
@@ -20363,7 +26140,7 @@ cmd_fork_sync() {
         # Check fork status
         local status_line ahead behind fork_status has_changes
         status_line=$(get_fork_status "$local_path" "$upstream_remote" "$up_branch")
-        IFS=$'\t' read -r ahead behind fork_status has_changes <<< "$status_line"
+        IFS=$'\t' run_with_input "$status_line" read -r ahead behind fork_status has_changes
 
         if [[ "$fork_status" == "synced" ]]; then
             log_verbose "$repo_id is already synced"
@@ -20433,18 +26210,19 @@ cmd_fork_sync() {
         fi
 
         if [[ "$sync_ok" == "true" ]]; then
+            # A requested push that fails leaves the fork unsynced on origin.
+            if [[ "$do_push" == "true" ]]; then
+                if ! git -C "$local_path" push origin "$up_branch" --quiet 2>/dev/null; then
+                    log_error "$repo_id synced via $strategy locally, but the push to origin failed"
+                    failed=$((failed + 1))
+                    write_result "$repo_id" "fork-sync" "failed" "0" "synced via $strategy; push to origin failed" "$local_path"
+                    continue
+                fi
+                log_verbose "Pushed $repo_id to origin/$up_branch"
+            fi
             log_success "$repo_id synced via $strategy"
             synced=$((synced + 1))
             write_result "$repo_id" "fork-sync" "synced" "0" "synced via $strategy" "$local_path"
-
-            # Push to origin if requested
-            if [[ "$do_push" == "true" ]]; then
-                if git -C "$local_path" push origin "$up_branch" --quiet 2>/dev/null; then
-                    log_verbose "Pushed $repo_id to origin/$up_branch"
-                else
-                    log_warn "Failed to push $repo_id to origin"
-                fi
-            fi
         else
             log_error "Failed to sync $repo_id via $strategy"
             failed=$((failed + 1))
@@ -20455,17 +26233,39 @@ cmd_fork_sync() {
     echo "" >&2
     log_info "Summary: $synced synced, $failed failed, $skipped skipped"
 
-    [[ "$failed" -gt 0 ]] && return 1
-    return 0
+    local exit_code=0
+    [[ "$failed" -gt 0 ]] && exit_code=1
+    emit_fork_sync_json "$exit_code" "$total" "$checked" "$synced" "$skipped" "$failed" "$strategy" "$upstream_remote"
+    return "$exit_code"
 }
 
 #------------------------------------------------------------------------------
 # cmd_fork_clean: Clean main branch pollution with rescue branch backup
 #------------------------------------------------------------------------------
 cmd_fork_clean() {
+    local total=0 cleaned=0 rescued=0 skipped=0 failed=0 checked=0 removed_total=0 retained_total=0 counts_complete=true
+    emit_fork_clean_result() {
+        [[ "$JSON_OUTPUT" == true ]] || return 0
+        local result_code="$1" reason="${2:-}" results_json='[]' data_json error_json=null
+        if [[ -n "${RESULTS_FILE:-}" && -f "$RESULTS_FILE" ]]; then
+            local row separator=""
+            results_json="["
+            while IFS= read -r row; do
+                [[ -n "$row" ]] || continue
+                results_json+="$separator$row"
+                separator=","
+            done < "$RESULTS_FILE"
+            results_json+="]"
+        fi
+        [[ -z "$reason" ]] || error_json="\"$(json_escape "$reason")\""
+        data_json=$(printf '{"summary":{"configured":%d,"checked":%d,"cleaned":%d,"rescued":%d,"failed":%d,"skipped":%d,"removed_commits":%d,"retained_commits":%d,"counts_complete":%s},"dry_run":%s,"results":%s,"error":%s}' \
+            "$total" "$checked" "$cleaned" "$rescued" "$failed" "$skipped" "$removed_total" "$retained_total" "$counts_complete" "$DRY_RUN" "$results_json" "$error_json")
+        emit_structured "$(build_json_envelope fork-clean "$data_json" "{\"exit_code\":$result_code}")"
+    }
     if [[ ! -d "$RU_CONFIG_DIR" ]]; then
         log_info "No configuration found. Run: ru init"
-        exit 0
+        emit_fork_clean_result 0
+        return 0
     fi
 
     local upstream_remote repos_pattern do_fetch do_push no_rescue do_reset do_force strategy
@@ -20474,27 +26274,62 @@ cmd_fork_clean() {
     # --reset requires --force
     if [[ "$do_reset" == "true" && "$do_force" != "true" ]]; then
         log_error "fork-clean --reset requires --force to confirm destructive operation"
-        exit 4
+        counts_complete=false
+        emit_fork_clean_result 4 reset_requires_force
+        return 4
     fi
 
+    local configured_repos
+    if ! configured_repos=$(get_all_repos); then
+        log_error "Could not read configured repositories; fork cleanup was not started"
+        counts_complete=false
+        emit_fork_clean_result 3 config_read_failed
+        return 3
+    fi
     local repos=()
     while IFS= read -r line; do
         [[ -n "$line" ]] && repos+=("$line")
-    done < <(get_all_repos)
+    done < <(printf '%s\n' "$configured_repos")
 
-    local total=${#repos[@]}
+    total=${#repos[@]}
     if [[ "$total" -eq 0 ]]; then
         log_info "No repositories configured."
-        exit 0
+        emit_fork_clean_result 0
+        return 0
     fi
 
-    local cleaned=0 rescued=0 skipped=0 failed=0 checked=0
+    local up_branch="" before_sha=""
+
+    # Capture actual refs for every outcome, including refusal and dirty skips.
+    # Totals therefore describe preserved history across the entire run.
+    record_fork_clean_result() {
+        local _fc_repo="$1" _fc_status="$2" _fc_message="$3" _fc_path="$4"
+        local _fc_branch="${up_branch:-}" _fc_before="${before_sha:-}" _fc_after _fc_removed _fc_retained
+        local _fc_details='{"before_sha":null,"after_sha":null,"removed_commits":null,"retained_commits":null,"counts_available":false}'
+        if [[ -z "$_fc_branch" ]]; then
+            _fc_branch=$(get_upstream_default_branch "$_fc_path" "$upstream_remote") || _fc_branch=""
+        fi
+        if [[ -n "$_fc_branch" ]] && _fc_after=$(git -C "$_fc_path" rev-parse "refs/heads/$_fc_branch" 2>/dev/null); then
+            # Missing before state occurs only before any local branch operation.
+            [[ -z "$_fc_before" ]] && _fc_before="$_fc_after"
+            if _fc_removed=$(git -C "$_fc_path" rev-list --count "$_fc_after..$_fc_before" 2>/dev/null) &&
+               _fc_retained=$(git -C "$_fc_path" rev-list --count "${upstream_remote}/${_fc_branch}..$_fc_after" 2>/dev/null); then
+                _fc_details=$(printf '{"before_sha":"%s","after_sha":"%s","removed_commits":%d,"retained_commits":%d,"counts_available":true}' "$_fc_before" "$_fc_after" "$_fc_removed" "$_fc_retained")
+                removed_total=$((removed_total + _fc_removed))
+                retained_total=$((retained_total + _fc_retained))
+            fi
+        fi
+        [[ "$_fc_details" == *'"counts_available":false'* ]] && counts_complete=false
+        write_result "$_fc_repo" fork-clean "$_fc_status" 0 "$_fc_message" "$_fc_path" "$_fc_details"
+    }
 
     [[ "$DRY_RUN" == "true" ]] && log_info "Dry run — no changes will be made"
     log_info "Fork Clean ($total repos, upstream: $upstream_remote)"
     echo "" >&2
 
     for repo_spec in "${repos[@]}"; do
+        up_branch=""
+        before_sha=""
         local url branch custom_name local_path repo_id
         if ! resolve_repo_spec "$repo_spec" "$PROJECTS_DIR" "$LAYOUT" url branch custom_name local_path repo_id; then
             continue
@@ -20505,12 +26340,15 @@ cmd_fork_clean() {
         fi
 
         if [[ ! -d "$local_path" ]] || ! is_git_repo "$local_path"; then
+            skipped=$((skipped + 1))
+            record_fork_clean_result "$repo_id" skipped "local repository unavailable" "$local_path"
             continue
         fi
 
         if ! has_upstream_remote "$local_path" "$upstream_remote"; then
             skipped=$((skipped + 1))
             log_verbose "Skipping $repo_id (no $upstream_remote remote)"
+            record_fork_clean_result "$repo_id" skipped "no upstream remote" "$local_path"
             continue
         fi
 
@@ -20521,16 +26359,20 @@ cmd_fork_clean() {
             if ! git -C "$local_path" fetch "$upstream_remote" --quiet 2>/dev/null; then
                 log_warn "Failed to fetch $upstream_remote for $repo_id"
                 failed=$((failed + 1))
-                write_result "$repo_id" "fork-clean" "failed" "0" "fetch failed" "$local_path"
+                record_fork_clean_result "$repo_id" failed "fetch failed" "$local_path"
                 continue
             fi
         fi
 
-        local up_branch
         if ! up_branch=$(get_upstream_default_branch "$local_path" "$upstream_remote"); then
             log_warn "Cannot determine upstream branch for $repo_id"
             failed=$((failed + 1))
-            write_result "$repo_id" "fork-clean" "failed" "0" "unknown upstream branch" "$local_path"
+            record_fork_clean_result "$repo_id" failed "unknown upstream branch" "$local_path"
+            continue
+        fi
+        if ! before_sha=$(git -C "$local_path" rev-parse "$up_branch"); then
+            failed=$((failed + 1))
+            record_fork_clean_result "$repo_id" failed "cannot inspect original branch" "$local_path"
             continue
         fi
 
@@ -20538,7 +26380,7 @@ cmd_fork_clean() {
         if ! detect_main_pollution "$local_path" "$upstream_remote" "$up_branch"; then
             log_verbose "$repo_id is clean (no local commits on $up_branch)"
             skipped=$((skipped + 1))
-            write_result "$repo_id" "fork-clean" "clean" "0" "no pollution" "$local_path"
+            record_fork_clean_result "$repo_id" clean "no pollution" "$local_path"
             continue
         fi
 
@@ -20546,19 +26388,18 @@ cmd_fork_clean() {
         if repo_is_dirty "$local_path"; then
             log_warn "$repo_id has uncommitted changes, skipping"
             skipped=$((skipped + 1))
-            write_result "$repo_id" "fork-clean" "skipped" "0" "dirty working tree" "$local_path"
+            record_fork_clean_result "$repo_id" skipped "dirty working tree" "$local_path"
             continue
         fi
 
         local ahead
         ahead=$(git -C "$local_path" rev-list --count "${upstream_remote}/${up_branch}..${up_branch}" 2>/dev/null || echo "?")
-
         if [[ "$DRY_RUN" == "true" ]]; then
-            local action_desc="ff-only reset"
+            local action_desc="fast-forward while preserving local commits"
             [[ "$do_reset" == "true" ]] && action_desc="hard reset"
             log_step "[dry-run] Would clean $repo_id ($up_branch): $ahead local commit(s), $action_desc to ${upstream_remote}/${up_branch}"
             [[ "$no_rescue" != "true" ]] && log_step "[dry-run] Would create rescue branch for $repo_id"
-            write_result "$repo_id" "fork-clean" "dry-run" "0" "would clean $ahead commit(s)" "$local_path"
+            record_fork_clean_result "$repo_id" dry-run "$ahead local commit(s); $action_desc" "$local_path"
             continue
         fi
 
@@ -20571,7 +26412,7 @@ cmd_fork_clean() {
             else
                 log_error "Failed to create rescue branch for $repo_id, skipping"
                 failed=$((failed + 1))
-                write_result "$repo_id" "fork-clean" "failed" "0" "rescue branch creation failed" "$local_path"
+                record_fork_clean_result "$repo_id" failed "rescue branch creation failed" "$local_path"
                 continue
             fi
         fi
@@ -20583,7 +26424,7 @@ cmd_fork_clean() {
             if ! git -C "$local_path" checkout "$up_branch" --quiet 2>/dev/null; then
                 log_warn "Failed to checkout $up_branch for $repo_id"
                 failed=$((failed + 1))
-                write_result "$repo_id" "fork-clean" "failed" "0" "checkout failed" "$local_path"
+                record_fork_clean_result "$repo_id" failed "checkout failed" "$local_path"
                 continue
             fi
         fi
@@ -20608,29 +26449,48 @@ cmd_fork_clean() {
         fi
 
         if [[ "$clean_ok" == "true" ]]; then
-            log_success "$repo_id: cleaned $up_branch ($ahead local commit(s) removed)"
-            cleaned=$((cleaned + 1))
-            write_result "$repo_id" "fork-clean" "cleaned" "0" "removed $ahead local commit(s)" "$local_path"
-
+            local after_sha removed retained
+            if ! after_sha=$(git -C "$local_path" rev-parse "$up_branch") ||
+               ! removed=$(git -C "$local_path" rev-list --count "$after_sha..$before_sha") ||
+               ! retained=$(git -C "$local_path" rev-list --count "${upstream_remote}/${up_branch}..$after_sha"); then
+                failed=$((failed + 1))
+                record_fork_clean_result "$repo_id" failed "cannot verify resulting branch" "$local_path"
+                continue
+            fi
             if [[ "$do_push" == "true" ]]; then
-                if git -C "$local_path" push origin "$up_branch" --force-with-lease --quiet 2>/dev/null; then
-                    log_verbose "Pushed $repo_id to origin/$up_branch"
-                else
+                local -a push_options=()
+                [[ "$do_reset" == "true" ]] && push_options+=(--force-with-lease)
+                if ! git -C "$local_path" push origin "$up_branch" ${push_options[@]+"${push_options[@]}"} --quiet; then
                     log_warn "Failed to push $repo_id to origin"
+                    failed=$((failed + 1))
+                    record_fork_clean_result "$repo_id" failed "local operation completed; push failed" "$local_path"
+                    continue
                 fi
+                log_verbose "Pushed $repo_id to origin/$up_branch"
+            fi
+            if [[ "$after_sha" == "$before_sha" ]]; then
+                log_info "$repo_id: preserved $retained local commit(s); $up_branch unchanged"
+                skipped=$((skipped + 1))
+                record_fork_clean_result "$repo_id" preserved "removed $removed local commit(s); preserved $retained; branch unchanged" "$local_path"
+            else
+                log_success "$repo_id: cleaned $up_branch (removed $removed local commit(s); preserved $retained)"
+                cleaned=$((cleaned + 1))
+                record_fork_clean_result "$repo_id" cleaned "removed $removed local commit(s); preserved $retained" "$local_path"
             fi
         else
-            log_error "Failed to clean $repo_id"
+            log_error "Failed to clean $repo_id; local commits preserved"
             failed=$((failed + 1))
-            write_result "$repo_id" "fork-clean" "failed" "0" "reset failed" "$local_path"
+            record_fork_clean_result "$repo_id" failed "branch operation failed; local commits preserved" "$local_path"
         fi
     done
 
     echo "" >&2
     log_info "Summary: $cleaned cleaned, $rescued rescue branches created, $failed failed, $skipped skipped"
 
-    [[ "$failed" -gt 0 ]] && return 1
-    return 0
+    local result_code=0
+    [[ "$failed" -gt 0 ]] && result_code=1
+    emit_fork_clean_result "$result_code"
+    return "$result_code"
 }
 
 #==============================================================================
@@ -20735,14 +26595,12 @@ cs_process_repo() {
     if ! repo_is_dirty "$repo_path"; then
         return 0
     fi
+    CS_DIRTY_REPOS=$((CS_DIRTY_REPOS + 1))
 
-    # Get current branch
     local branch
     branch=$(git -C "$repo_path" symbolic-ref --short HEAD 2>/dev/null || echo "detached")
-
-    # Protected branch guard
     case "$branch" in
-        main|master|release/*|production|staging)
+        main|release/*|production|staging|detached)
             log_warn "Skipping $repo_name: on protected branch '$branch' (use a feature branch)"
             return 0
             ;;
@@ -20750,169 +26608,109 @@ cs_process_repo() {
 
     local task_id
     task_id=$(cs_extract_task_id "$branch")
-
-    # Parse git status into buckets
-    # Associative arrays: bucket -> file list (newline-separated)
-    local -A bucket_files
-    local -A bucket_statuses
-    local -A staged_files
-
-    # Handle pre-staged files
-    if [[ "$respect_staging" == "true" ]]; then
-        local staged_output
-        staged_output=$(git -C "$repo_path" diff --cached --name-status 2>/dev/null)
-        if [[ -n "$staged_output" ]]; then
-            staged_files["__has_staged"]="true"
-            while IFS=$'\t' read -r status_code filepath; do
-                [[ -z "$filepath" ]] && continue
-                staged_files["$filepath"]="$status_code"
-            done <<< "$staged_output"
-        fi
+    if ! load_repo_agent_config "$repo_path"; then
+        log_error "Cannot load candidate file policy for $repo_name"
+        CS_FAILED_COMMITS=$((CS_FAILED_COMMITS + 1))
+        return 1
     fi
-
-    # Parse porcelain status (NUL-safe)
-    # Format: XY filepath\0 for normal, XY old\0new\0 for renames/copies
-    while IFS= read -r -d '' entry; do
-        [[ -z "$entry" ]] && continue
-        local status_code="${entry:0:2}"
-        local filepath="${entry:3}"
-
-        # Clean up status code (trim spaces)
-        status_code="${status_code// /}"
-        [[ -z "$status_code" ]] && continue
-
-        # For renames (R) and copies (C), consume the second NUL-delimited path
-        # which is the destination; use the destination as the filepath
-        case "$status_code" in
-            R*|C*)
-                local new_path=""
-                IFS= read -r -d '' new_path || true
-                [[ -n "$new_path" ]] && filepath="$new_path"
-                ;;
-        esac
-
-        # Skip if already in staged group (when respecting staging)
-        if [[ "$respect_staging" == "true" && -n "${staged_files[$filepath]:-}" ]]; then
-            continue
+    local manifest_dir filepath bucket
+    manifest_dir=$(mktemp -d "${TMPDIR:-/tmp}/ru-commit-sweep.XXXXXX") || return 1
+    if ! git -C "$repo_path" diff --cached --no-renames --name-only -z HEAD > "$manifest_dir/staged" ||
+       ! git -C "$repo_path" diff --no-renames --name-only -z HEAD > "$manifest_dir/changed" ||
+       ! git -C "$repo_path" ls-files --others --exclude-standard -z >> "$manifest_dir/changed"; then
+        log_error "Cannot inspect exact changed paths for $repo_name"
+        CS_FAILED_COMMITS=$((CS_FAILED_COMMITS + 1))
+        return 1
+    fi
+    local -A staged_paths=() seen_paths=()
+    local -a staged_group=() source_group=() test_group=() doc_group=() config_group=()
+    while IFS= read -r -d '' filepath; do
+        staged_paths["$filepath"]=1
+        if [[ "$respect_staging" == true ]] && ! is_file_denied "$filepath"; then
+            staged_group+=("$filepath")
         fi
-
-        # Skip denied files
-        if is_file_denied "$filepath" 2>/dev/null; then
+    done < "$manifest_dir/staged"
+    while IFS= read -r -d '' filepath; do
+        [[ -n "$filepath" ]] || continue
+        [[ -z "${seen_paths[$filepath]:-}" ]] || continue
+        seen_paths["$filepath"]=1
+        # Existing staged work is never implicitly swept. The explicit staged
+        # group uses its exact index blobs, including partial staging.
+        [[ -z "${staged_paths[$filepath]:-}" ]] || continue
+        if is_file_denied "$filepath"; then
             log_verbose "Skipping denied file: $filepath"
             continue
         fi
-
-        local bucket
         bucket=$(cs_classify_file "$filepath")
-        bucket_files["$bucket"]+="$filepath"$'\n'
-        # Store the dominant status for this bucket
-        [[ -z "${bucket_statuses[$bucket]:-}" ]] && bucket_statuses["$bucket"]="$status_code"
-    done < <(git -C "$repo_path" status --porcelain=v1 -z 2>/dev/null)
+        case "$bucket" in
+            test) test_group+=("$filepath") ;;
+            doc) doc_group+=("$filepath") ;;
+            config) config_group+=("$filepath") ;;
+            *) source_group+=("$filepath") ;;
+        esac
+    done < "$manifest_dir/changed"
 
-    # Build commit plan
-    local plan_entries=()
+    local commits_json='[]' plan_json files_json commit_json msg prefix scope commit_source
     local commit_count=0
-
-    # If respecting staging and there are staged files, add them as first group
-    if [[ "$respect_staging" == "true" && "${staged_files[__has_staged]:-}" == "true" ]]; then
-        local staged_list=""
-        local staged_count=0
-        for f in "${!staged_files[@]}"; do
-            [[ "$f" == "__has_staged" ]] && continue
-            staged_list+="$f"$'\n'
-            ((staged_count++))
-        done
-        if [[ "$staged_count" -gt 0 ]]; then
-            plan_entries+=("staged|wip: manually staged changes|$staged_list")
-            ((commit_count++))
-        fi
-    fi
-
-    # Build a commit for each non-empty bucket
-    for bucket in source test doc config; do
-        local files="${bucket_files[$bucket]:-}"
-        [[ -z "$files" ]] && continue
-
-        # Remove trailing newline
-        files="${files%$'\n'}"
-
-        local status_code="${bucket_statuses[$bucket]:-M}"
-        local prefix
-        prefix=$(cs_commit_prefix "$bucket" "$status_code")
-
-        # Extract scope from first file
-        local first_file
-        first_file=$(head -1 <<< "$files")
-        local scope
-        scope=$(cs_extract_scope "$first_file")
-
-        # Build message
-        local msg="${prefix}(${scope}): update ${scope} ${bucket}"
-        if [[ -n "$task_id" ]]; then
-            msg+=" ($task_id)"
-        fi
-
-        plan_entries+=("$bucket|$msg|$files")
-        ((commit_count++))
-    done
-
-    if [[ "$commit_count" -eq 0 ]]; then
-        return 0
-    fi
-
-    # Output plan / execute
-    local succeeded=0
-    local failed=0
-
-    for entry in "${plan_entries[@]}"; do
-        local bucket_name msg file_list
-        # shellcheck disable=SC2034  # bucket_name parsed as part of delimited format but unused here
-        IFS='|' read -r bucket_name msg file_list <<< "$entry"
-
-        local file_count
-        file_count=$(echo "$file_list" | grep -c .)
-
-        if [[ "$execute_mode" == "true" ]]; then
-            # Stage files
-            local add_failed="false"
-            while IFS= read -r f; do
-                [[ -z "$f" ]] && continue
-                if ! git -C "$repo_path" add -- "$f" 2>/dev/null; then
-                    add_failed="true"
-                fi
-            done <<< "$file_list"
-
-            # Commit
-            if [[ "$add_failed" != "true" ]] && git -C "$repo_path" commit -m "$msg" --no-verify 2>/dev/null; then
-                log_success "$repo_name: $msg ($file_count file(s))"
-                ((succeeded++))
-            else
-                # Rollback staging
-                git -C "$repo_path" reset HEAD -- 2>/dev/null
-                log_error "$repo_name: failed to commit '$msg'"
-                ((failed++))
-            fi
+    for bucket in staged source test doc config; do
+        local -a group_paths=()
+        case "$bucket" in
+            staged) group_paths=( ${staged_group[@]+"${staged_group[@]}"} ) ;;
+            source) group_paths=( ${source_group[@]+"${source_group[@]}"} ) ;;
+            test) group_paths=( ${test_group[@]+"${test_group[@]}"} ) ;;
+            doc) group_paths=( ${doc_group[@]+"${doc_group[@]}"} ) ;;
+            config) group_paths=( ${config_group[@]+"${config_group[@]}"} ) ;;
+        esac
+        [[ ${#group_paths[@]} -gt 0 ]] || continue
+        commit_source=worktree
+        if [[ "$bucket" == staged ]]; then
+            commit_source=index
+            msg='wip: manually staged changes'
         else
-            log_step "$repo_name: $msg ($file_count file(s))"
-            while IFS= read -r f; do
-                [[ -z "$f" ]] && continue
-                log_verbose "  $f"
-            done <<< "$file_list"
-            ((succeeded++))
+            prefix=$(cs_commit_prefix "$bucket" M)
+            scope=$(cs_extract_scope "${group_paths[0]}")
+            msg="${prefix}(${scope}): update ${scope} ${bucket}"
+            [[ -z "$task_id" ]] || msg+=" ($task_id)"
         fi
+        files_json=$(printf '%s\0' "${group_paths[@]}" | jq -Rsc 'split("\u0000") | map(select(length > 0))') || return 1
+        commit_json=$(jq -cn --arg message "$msg" --arg source "$commit_source" --argjson files "$files_json" \
+            '{message:$message,source:$source,files:$files}') || return 1
+        commits_json=$(run_with_input "$commits_json" jq -c --argjson commit "$commit_json" '. + [$commit]') || return 1
+        commit_count=$((commit_count + 1))
+        [[ "$execute_mode" == true ]] || log_step "$repo_name: $msg (${#group_paths[@]} file(s))"
     done
-
-    # Return counts via global accumulators
-    CS_TOTAL_COMMITS=$((CS_TOTAL_COMMITS + succeeded))
-    CS_FAILED_COMMITS=$((CS_FAILED_COMMITS + failed))
-    CS_DIRTY_REPOS=$((CS_DIRTY_REPOS + 1))
+    [[ "$commit_count" -gt 0 ]] || return 0
     CS_PLANNED_COMMITS=$((CS_PLANNED_COMMITS + commit_count))
+    [[ "$execute_mode" == true ]] || return 0
+    plan_json=$(jq -cn --argjson commits "$commits_json" '{commits:$commits,push:false}') || return 1
+    local before created rc=0
+    before=$(git -C "$repo_path" rev-parse HEAD) || return 1
+    local AGENT_SWEEP_EXECUTION_MODE=agent
+    execute_commit_plan "$plan_json" "$repo_path" || rc=$?
+    created=$(git -C "$repo_path" rev-list --count "$before..HEAD") || created=0
+    CS_TOTAL_COMMITS=$((CS_TOTAL_COMMITS + created))
+    if [[ "$rc" -ne 0 || "$created" -ne "$commit_count" ]]; then
+        local remaining=$((commit_count - created))
+        [[ "$remaining" -gt 0 ]] || remaining=1
+        CS_FAILED_COMMITS=$((CS_FAILED_COMMITS + remaining))
+        log_error "$repo_name: candidate plan incomplete ($created/$commit_count commits created)"
+        return 1
+    fi
+    log_success "$repo_name: $created validated commit(s) created"
+    return 0
 }
 
 cmd_commit_sweep() {
     local execute_mode="false"
     local respect_staging="false"
     local repos_pattern=""
+    if ! command -v jq >/dev/null 2>&1; then
+        log_error "commit-sweep requires jq to validate exact candidate plans"
+        if [[ "$JSON_OUTPUT" == true ]]; then
+            emit_structured "$(build_json_envelope commit-sweep '{"error":"missing_jq"}' '{"exit_code":3}')"
+        fi
+        return 3
+    fi
 
     # Parse arguments
     for arg in "${ARGS[@]}"; do
@@ -20927,6 +26725,15 @@ cmd_commit_sweep() {
                 ;;
         esac
     done
+
+    local configured_repos
+    if ! configured_repos=$(get_all_repos); then
+        log_error "Could not read configured repositories; commit-sweep was not started"
+        if [[ "$JSON_OUTPUT" == true ]]; then
+            emit_structured "$(build_json_envelope commit-sweep '{"error":"config_read_failed"}' '{"exit_code":3}')"
+        fi
+        return 3
+    fi
 
     # Global accumulators
     CS_TOTAL_COMMITS=0
@@ -20969,10 +26776,16 @@ cmd_commit_sweep() {
         local repo_name
         repo_name=$(basename "$local_path")
 
-        cs_process_repo "$local_path" "$repo_name" "$execute_mode" "$respect_staging"
-    done < <(get_all_repos)
+        local failures_before="$CS_FAILED_COMMITS"
+        if ! cs_process_repo "$local_path" "$repo_name" "$execute_mode" "$respect_staging" &&
+           [[ "$CS_FAILED_COMMITS" -eq "$failures_before" ]]; then
+            CS_FAILED_COMMITS=$((CS_FAILED_COMMITS + 1))
+        fi
+    done < <(printf '%s\n' "$configured_repos")
 
     local clean_repos=$((repos_scanned - CS_DIRTY_REPOS))
+    local exit_code=0
+    [[ "$CS_FAILED_COMMITS" -eq 0 ]] || exit_code=1
 
     # Summary
     if [[ "$JSON_OUTPUT" == "true" ]]; then
@@ -20981,7 +26794,7 @@ cmd_commit_sweep() {
             "$repos_scanned" "$CS_DIRTY_REPOS" "$clean_repos" \
             "$CS_PLANNED_COMMITS" "$CS_TOTAL_COMMITS" "$CS_FAILED_COMMITS" \
             "$([ "$execute_mode" == "true" ] && echo "execute" || echo "dry-run")")
-        emit_structured "$(build_json_envelope "commit-sweep" "$data_json")"
+        emit_structured "$(build_json_envelope "commit-sweep" "$data_json" "{\"exit_code\":$exit_code}")"
     else
         printf '\n' >&2
         log_info "Summary: $repos_scanned scanned, $CS_DIRTY_REPOS dirty, $clean_repos clean"
@@ -20993,71 +26806,12 @@ cmd_commit_sweep() {
         fi
     fi
 
-    [[ "$CS_FAILED_COMMITS" -gt 0 ]] && return 1
-    return 0
+    return "$exit_code"
 }
 
 #==============================================================================
 # SECTION 13.7: QUALITY GATES FRAMEWORK
 #==============================================================================
-
-#------------------------------------------------------------------------------
-# detect_test_command: Auto-detect the test command for a project
-#
-# Args:
-#   $1 - Project directory path
-#
-# Returns:
-#   0 if command detected, 1 if no test framework found
-#
-# Outputs:
-#   Test command to stdout
-#------------------------------------------------------------------------------
-detect_test_command() {
-    local project_dir="$1"
-
-    # Check Makefile for test target
-    if [[ -f "$project_dir/Makefile" ]] && grep -q "^test:" "$project_dir/Makefile" 2>/dev/null; then
-        echo "make test"
-        return 0
-    fi
-
-    # Check for package.json (npm/node)
-    if [[ -f "$project_dir/package.json" ]]; then
-        if jq -e '.scripts.test' "$project_dir/package.json" >/dev/null 2>&1; then
-            echo "npm test"
-            return 0
-        fi
-    fi
-
-    # Check for Cargo.toml (Rust)
-    if [[ -f "$project_dir/Cargo.toml" ]]; then
-        echo "cargo test"
-        return 0
-    fi
-
-    # Check for Python projects
-    if [[ -f "$project_dir/pyproject.toml" ]] || [[ -f "$project_dir/setup.py" ]]; then
-        if [[ -d "$project_dir/tests" ]] || [[ -d "$project_dir/test" ]]; then
-            echo "pytest"
-            return 0
-        fi
-    fi
-
-    # Check for Go projects
-    if [[ -f "$project_dir/go.mod" ]]; then
-        echo "go test ./..."
-        return 0
-    fi
-
-    # Check for shell test scripts
-    if [[ -x "$project_dir/scripts/run_all_tests.sh" ]]; then
-        echo "./scripts/run_all_tests.sh"
-        return 0
-    fi
-
-    return 1
-}
 
 #------------------------------------------------------------------------------
 # detect_lint_command: Auto-detect the lint command for a project
@@ -21119,9 +26873,11 @@ detect_lint_command() {
 #   $1 - Project directory path
 #   $2 - Optional: Test command override
 #   $3 - Optional: Timeout in seconds (default: 300)
+#   $4 - Optional: Retained artifact directory inside an AI workflow. In this
+#        mode the caller's absolute deadline owns the process group and timeout.
 #
 # Returns:
-#   0 on success, 1 on failure, 2 if no tests found
+#   Actual command exit status, or 2 with ran=false if no tests found
 #
 # Outputs:
 #   JSON result object to stdout
@@ -21130,6 +26886,7 @@ run_test_gate() {
     local project_dir="$1"
     local test_cmd="${2:-}"
     local timeout="${3:-300}"
+    local retained_dir="${4:-}"
     local start_time
     local exit_code=0
     local output=""
@@ -21146,28 +26903,52 @@ run_test_gate() {
 
     log_verbose "Running tests: $test_cmd"
 
-    # Run tests with timeout (portable: use gtimeout on macOS if available)
-    local timeout_cmd="timeout"
-    if ! command -v timeout &>/dev/null; then
-        if command -v gtimeout &>/dev/null; then
-            timeout_cmd="gtimeout"
-        else
-            timeout_cmd=""
-            log_verbose "No timeout command available; running tests without timeout"
+    if [[ -n "$retained_dir" ]]; then
+        # This mode is only used inside run_inherited_ai_deadline. Do not start
+        # a nested timeout process group that could escape that watchdog.
+        local retained_path
+        for retained_path in test.stdout test.stderr test.started; do
+            if [[ -e "$retained_dir/$retained_path" || -L "$retained_dir/$retained_path" ]]; then
+                jq -n '{ran:false,ok:false,reason:"test_artifact_collision"}'
+                return 2
+            fi
+        done
+        if (
+            set -C
+            (
+                printf '%s\n' "$test_cmd" > "$retained_dir/test.started" || exit 125
+                cd "$project_dir" && bash -c "$test_cmd"
+            ) > "$retained_dir/test.stdout" 2> "$retained_dir/test.stderr"
+        ); then exit_code=0; else exit_code=$?; fi
+        if [[ ! -f "$retained_dir/test.started" ]]; then
+            jq -n '{ran:false,ok:false,reason:"test_artifact_write_failed"}'
+            return 2
         fi
-    fi
-
-    if [[ -n "$timeout_cmd" ]]; then
-        if output=$(cd "$project_dir" && "$timeout_cmd" "$timeout" bash -c "$test_cmd" 2>&1); then
-            exit_code=0
-        else
-            exit_code=$?
-        fi
+        output=$(cat "$retained_dir/test.stdout" "$retained_dir/test.stderr" | tail -n 10 | cut -c1-200) || return 2
     else
-        if output=$(cd "$project_dir" && bash -c "$test_cmd" 2>&1); then
-            exit_code=0
+        # Run standalone tests with timeout when available.
+        local timeout_cmd="timeout"
+        if ! command -v timeout &>/dev/null; then
+            if command -v gtimeout &>/dev/null; then
+                timeout_cmd="gtimeout"
+            else
+                timeout_cmd=""
+                log_verbose "No timeout command available; running tests without timeout"
+            fi
+        fi
+
+        if [[ -n "$timeout_cmd" ]]; then
+            if output=$(cd "$project_dir" && "$timeout_cmd" "$timeout" bash -c "$test_cmd" 2>&1); then
+                exit_code=0
+            else
+                exit_code=$?
+            fi
         else
-            exit_code=$?
+            if output=$(cd "$project_dir" && bash -c "$test_cmd" 2>&1); then
+                exit_code=0
+            else
+                exit_code=$?
+            fi
         fi
     fi
 
@@ -21206,7 +26987,7 @@ run_test_gate() {
 #   $2 - Optional: Lint command override
 #
 # Returns:
-#   0 on success, 1 on failure, 2 if no linter found
+#   Actual command exit status, or 2 with ran=false if no linter found
 #
 # Outputs:
 #   JSON result object to stdout
@@ -21264,28 +27045,67 @@ run_lint_gate() {
 #
 # Args:
 #   $1 - Project directory path
-#   $2 - Optional: "staged" to scan only staged changes
+#   $2 - Optional: "staged", or "candidate" with a private index in $3
 #
 # Returns:
-#   0 on success (no secrets), 1 on failure (secrets found), 2 on warning
+#   0=clean, 1=external findings, 2=heuristic findings, 3=unresolved scan error
 #
 # Outputs:
 #   JSON result object to stdout
 #------------------------------------------------------------------------------
+# Materialize exact index blobs as regular files, preserving their names.
+# Git filters and symlink targets must not substitute bytes during scanning.
+materialize_secret_candidate() {
+    local repo_path="$1" index_file="$2" snapshot_dir="$3"
+    local manifest entry metadata file mode blob stage
+    mkdir -p -- "$snapshot_dir" || return 1
+    manifest=$(mktemp "${TMPDIR:-/tmp}/ru-secret-index.XXXXXX") || return 1
+    GIT_INDEX_FILE="$index_file" git -C "$repo_path" ls-files --stage -z > "$manifest" || return 1
+    while IFS= read -r -d '' entry; do
+        metadata="${entry%%$'\t'*}"
+        file="${entry#*$'\t'}"
+        mode="${metadata%% *}"
+        blob="${metadata#* }"
+        blob="${blob%% *}"
+        stage="${metadata##* }"
+        [[ "$stage" == 0 ]] || return 1
+        [[ "$mode" == 160000 ]] && continue
+        case "$file" in
+            ""|/*|../*|*/../*|*/..|..) return 1 ;;
+        esac
+        if [[ "$file" == */* ]]; then
+            mkdir -p -- "$snapshot_dir/${file%/*}" || return 1
+        fi
+        git -C "$repo_path" cat-file blob "$blob" > "$snapshot_dir/$file" || return 1
+    done < "$manifest"
+}
+
 run_secret_scan() {
     local project_dir="$1"
     local scope="${2:-all}"
     local findings=()
     local exit_code=0
     local scanner_ran=false
+    local tool_used="heuristic"
+    if [[ "$scope" == candidate ]]; then
+        local snapshot_dir
+        snapshot_dir=$(mktemp -d "${TMPDIR:-/tmp}/ru-secret-candidate.XXXXXX") || return 3
+        if [[ -z "${3:-}" ]] || ! materialize_secret_candidate "$project_dir" "$3" "$snapshot_dir"; then
+            printf '%s\n' '{"ran":false,"ok":false,"warning":false,"tool":"candidate","findings":["Cannot read exact candidate blobs"]}'
+            return 3
+        fi
+        project_dir="$snapshot_dir"
+    fi
 
     # Layer 1: Use gitleaks if available
     if command -v gitleaks &>/dev/null; then
         log_verbose "Scanning for secrets with gitleaks"
         scanner_ran=true
-        local gl_output
-        if ! gl_output=$(gitleaks detect --source "$project_dir" --no-git 2>&1); then
-            exit_code=1
+        tool_used="gitleaks"
+        local gl_output gl_exit=0
+        gl_output=$(gitleaks dir --redact=100 "$project_dir" 2>&1) || gl_exit=$?
+        if [[ "$gl_exit" -ne 0 ]]; then
+            if [[ "$gl_exit" -eq 1 ]]; then exit_code=1; else exit_code=3; fi
             # Include first line of gitleaks output in findings
             local gl_summary
             gl_summary=$(echo "$gl_output" | head -3 | tr '\n' ' ')
@@ -21294,20 +27114,24 @@ run_secret_scan() {
     # Layer 2: Use detect-secrets if available (requires jq to parse output)
     elif command -v detect-secrets &>/dev/null && command -v jq &>/dev/null; then
         log_verbose "Scanning for secrets with detect-secrets"
-        local ds_output ds_count
-        if ds_output=$(detect-secrets scan "$project_dir" 2>/dev/null); then
-            ds_count=$(echo "$ds_output" | jq '.results | length' 2>/dev/null || echo "")
+        local ds_output ds_count ds_errors
+        ds_errors=$(mktemp "${TMPDIR:-/tmp}/ru-detect-secrets-errors.XXXXXX") || return 3
+        scanner_ran=true
+        tool_used="detect-secrets"
+        if ds_output=$(detect-secrets scan "$project_dir" --all-files 2> "$ds_errors"); then
+            ds_count=$(printf '%s' "$ds_output" | jq -er 'if (.results | type) == "object" then .results | length else error("Invalid results") end' 2>/dev/null) || ds_count=""
             if [[ "$ds_count" =~ ^[0-9]+$ ]]; then
-                scanner_ran=true
                 if [[ "$ds_count" -gt 0 ]]; then
                     exit_code=1
                     findings+=("detect-secrets: found $ds_count potential secrets")
                 fi
+            else
+                exit_code=3
+                findings+=("detect-secrets: invalid scanner response")
             fi
-        fi
-        # If detect-secrets failed or produced invalid output, scanner_ran stays false
-        if [[ "$scanner_ran" != "true" ]]; then
-            log_verbose "detect-secrets scan failed, falling back to regex patterns"
+        else
+            exit_code=3
+            findings+=("detect-secrets: scanner execution failed (diagnostics: $ds_errors)")
         fi
     fi
 
@@ -21351,7 +27175,9 @@ run_secret_scan() {
         )
 
         local diff_output
-        if [[ "$scope" == "staged" ]]; then
+        if [[ "$scope" == candidate ]]; then
+            diff_output=""
+        elif [[ "$scope" == "staged" ]]; then
             diff_output=$(git -C "$project_dir" diff --no-color --cached 2>/dev/null || true)
         else
             if git -C "$project_dir" rev-parse --verify HEAD >/dev/null 2>&1; then
@@ -21361,12 +27187,23 @@ run_secret_scan() {
             fi
         fi
 
+        local grep_exit
         for pattern in "${patterns[@]}"; do
             # Use -e to explicitly pass pattern (handles patterns starting with -)
             # Use case-insensitive matching to catch PASSWORD=, Password=, etc.
-            if echo "$diff_output" | grep -qiE -e "$pattern"; then
+            grep_exit=0
+            if [[ "$scope" == candidate ]]; then
+                grep -rqiE -e "$pattern" -- "$project_dir" || grep_exit=$?
+            else
+                printf '%s\n' "$diff_output" | grep -qiE -e "$pattern" || grep_exit=$?
+            fi
+            if [[ "$grep_exit" -eq 0 ]]; then
                 exit_code=2  # Warning
                 findings+=("Potential secret pattern: $pattern")
+            elif [[ "$grep_exit" -ne 1 ]]; then
+                exit_code=3
+                findings+=("Heuristic scanner failed to read candidate content")
+                break
             fi
         done
     fi
@@ -21388,7 +27225,6 @@ run_secret_scan() {
     fi
 
     # Determine which tool was actually used based on scanner_ran flag
-    local tool_used="heuristic"
     if [[ "$scanner_ran" == "true" ]]; then
         # If scanner_ran is true, an external tool succeeded
         if command -v gitleaks &>/dev/null; then
@@ -21452,7 +27288,12 @@ run_quality_gates() {
 
     # Load policy for this repo
     local policy_json
-    policy_json=$(load_policy_for_repo "$repo_id")
+    if ! policy_json=$(load_policy_for_repo "$repo_id") ||
+       ! run_with_input "$policy_json" jq -e -s 'length == 1 and (.[0] | type == "object")' >/dev/null; then
+        log_error "Cannot load quality-gate policy"
+        printf '{"overall_ok":false,"has_warning":false,"error":"invalid_policy","tests":null,"lint":null,"secrets":null}\n'
+        return 1
+    fi
 
     local test_cmd lint_cmd
     test_cmd=$(echo "$policy_json" | jq -r '.test_command // ""')
@@ -21464,11 +27305,24 @@ run_quality_gates() {
     lint_result=$(run_lint_gate "$wt_path" "$lint_cmd")
     local lint_exit=$?
 
-    if [[ $lint_exit -eq 1 ]]; then
+    if ! run_with_input "$lint_result" jq -e -s 'length == 1 and (.[0] |
+        type == "object" and
+        ((.ran == true and (.ok | type == "boolean") and
+          (.exit_code | type == "number" and floor == . and . >= 0 and . <= 255)) or
+         (.ran == false and .ok == null and .reason == "no_linter_found")))' >/dev/null; then
+        lint_result=$(jq -n --argjson exit_code "$lint_exit" '{ran:false,ok:false,reason:"invalid_gate_result",exit_code:$exit_code}')
+        overall_ok=false
+        log_error "Lint gate returned an invalid result"
+    elif [[ $lint_exit -eq 2 ]] && run_with_input "$lint_result" jq -e '.ran == false' >/dev/null; then
+        if run_with_input "$policy_json" jq -e '.require_lint == true' >/dev/null; then
+            overall_ok=false
+            log_error "Required linter is not configured"
+        else
+            log_verbose "No optional linter configured"
+        fi
+    elif [[ $lint_exit -ne 0 ]] || ! run_with_input "$lint_result" jq -e '.ran == true and .ok == true and .exit_code == 0' >/dev/null; then
         overall_ok=false
         log_error "Lint gate failed"
-    elif [[ $lint_exit -eq 2 ]]; then
-        log_verbose "No linter configured"
     else
         log_info "Lint gate passed"
     fi
@@ -21478,11 +27332,24 @@ run_quality_gates() {
     test_result=$(run_test_gate "$wt_path" "$test_cmd")
     local test_exit=$?
 
-    if [[ $test_exit -eq 1 ]]; then
+    if ! run_with_input "$test_result" jq -e -s 'length == 1 and (.[0] |
+        type == "object" and
+        ((.ran == true and (.ok | type == "boolean") and
+          (.exit_code | type == "number" and floor == . and . >= 0 and . <= 255)) or
+         (.ran == false and .ok == null and .reason == "no_tests_found")))' >/dev/null; then
+        test_result=$(jq -n --argjson exit_code "$test_exit" '{ran:false,ok:false,reason:"invalid_gate_result",exit_code:$exit_code}')
+        overall_ok=false
+        log_error "Test gate returned an invalid result"
+    elif [[ $test_exit -eq 2 ]] && run_with_input "$test_result" jq -e '.ran == false' >/dev/null; then
+        if run_with_input "$policy_json" jq -e '.require_tests == true' >/dev/null; then
+            overall_ok=false
+            log_error "Required tests are not configured"
+        else
+            log_verbose "No optional tests configured"
+        fi
+    elif [[ $test_exit -ne 0 ]] || ! run_with_input "$test_result" jq -e '.ran == true and .ok == true and .exit_code == 0' >/dev/null; then
         overall_ok=false
         log_error "Test gate failed"
-    elif [[ $test_exit -eq 2 ]]; then
-        log_verbose "No tests configured"
     else
         log_info "Test gate passed"
     fi
@@ -21492,12 +27359,18 @@ run_quality_gates() {
     secret_result=$(run_secret_scan "$wt_path")
     local secret_exit=$?
 
-    if [[ $secret_exit -eq 1 ]]; then
+    if ! run_with_input "$secret_result" jq -e -s 'length == 1 and (.[0] | type == "object" and .ran == true and
+        (.ok | type == "boolean") and (.warning | type == "boolean") and
+        (.findings | type == "array"))' >/dev/null; then
+        secret_result=$(jq -n --argjson exit_code "$secret_exit" '{ran:false,ok:false,warning:false,reason:"invalid_gate_result",exit_code:$exit_code,findings:[]}')
         overall_ok=false
-        log_error "Secret scan failed - secrets detected"
-    elif [[ $secret_exit -eq 2 ]]; then
+        log_error "Secret scan returned an invalid result"
+    elif [[ $secret_exit -eq 2 ]] && run_with_input "$secret_result" jq -e '.warning == true' >/dev/null; then
         has_warning=true
         log_warn "Secret scan warning - potential secrets detected"
+    elif [[ $secret_exit -ne 0 ]] || ! run_with_input "$secret_result" jq -e '.ok == true and .warning == false' >/dev/null; then
+        overall_ok=false
+        log_error "Secret scan failed - secrets detected"
     else
         log_info "Secret scan passed"
     fi
@@ -21546,17 +27419,21 @@ update_plan_with_gates() {
 
     # Merge gates result into plan's git section
     local updated_plan
-    updated_plan=$(jq --argjson gates "$gates_result" '
+    if ! updated_plan=$(jq --argjson gates "$gates_result" '
         .git = (.git // {}) |
         .git.tests = $gates.tests |
         .git.lint = $gates.lint |
         .git.secrets = $gates.secrets |
         .git.quality_gates_ok = $gates.overall_ok |
         .git.quality_gates_warning = $gates.has_warning
-    ' "$plan_file")
+    ' "$plan_file"); then
+        log_error "Cannot merge quality-gate results into review plan"
+        return 1
+    fi
 
-    echo "$updated_plan" > "$plan_file"
-    return 0
+    local plan_tmp
+    plan_tmp=$(mktemp "${plan_file}.XXXXXX") || return 1
+    printf '%s\n' "$updated_plan" > "$plan_tmp" && mv "$plan_tmp" "$plan_file"
 }
 
 #------------------------------------------------------------------------------
@@ -21674,6 +27551,16 @@ execute_gh_action_close() {
     local reason="$4"
     local comment="${5:-}"
 
+    # Issue plans use GitHub's state-reason spelling; gh's CLI uses a space.
+    # PR reasons are descriptive text used in the close comment.
+    if [[ "$target_type" == issue ]]; then
+        case "$reason" in
+            completed) ;;
+            not_planned|"not planned") reason='not planned' ;;
+            *) log_error "Unsupported issue close reason for $repo_id: $reason"; return 4 ;;
+        esac
+    fi
+
     local output exit_code
     if [[ "$target_type" == "issue" ]]; then
         if output=$(gh issue close "$number" -R "$repo_id" --reason "$reason" 2>&1); then
@@ -21729,6 +27616,7 @@ execute_gh_action_label() {
 execute_gh_actions() {
     local repo_id="$1"
     local plan_file="$2"
+    local expected_digest="${3:-}" wt_path="${4:-}"
 
     if [[ ! -f "$plan_file" ]]; then
         log_error "Plan file not found: $plan_file"
@@ -21760,6 +27648,14 @@ execute_gh_actions() {
 
     while IFS= read -r action_json; do
         [[ -n "$action_json" ]] || continue
+        if [[ -n "$expected_digest" ]]; then
+            if [[ "$(review_plan_digest "$plan_file")" != "$expected_digest" ]] ||
+               ! validate_review_identity "$repo_id" "$wt_path" "$plan_file" ||
+               ! ensure_review_approval "$repo_id" "$wt_path" "$plan_file"; then
+                log_error "Review plan or candidate changed before the next GitHub action for $repo_id"
+                return 1
+            fi
+        fi
 
         local action_canon
         action_canon=$(canonicalize_gh_action "$action_json")
@@ -21864,6 +27760,13 @@ execute_gh_actions() {
                 ;;
         esac
     done < <(jq -c '.gh_actions[]?' "$plan_file" 2>/dev/null)
+
+    if [[ -n "$expected_digest" ]] &&
+       { [[ "$(review_plan_digest "$plan_file")" != "$expected_digest" ]] ||
+         ! validate_review_identity "$repo_id" "$wt_path" "$plan_file"; }; then
+        log_error "Review plan or candidate changed during GitHub actions for $repo_id"
+        return 1
+    fi
 
     if [[ "$any_failed" == "true" ]]; then
         return 1
@@ -22163,17 +28066,19 @@ cmd_agent_sweep() {
     local attach_on_fail=false
     local execution_mode="agent"
     local secret_scan_mode="warn"
-    local json_output=false
+    local json_output="${JSON_OUTPUT:-false}"
     local max_file_mb_override=""
     local phase1_timeout="${AGENT_SWEEP_PHASE1_TIMEOUT:-300}"
     local phase2_timeout="${AGENT_SWEEP_PHASE2_TIMEOUT:-600}"
     local phase3_timeout="${AGENT_SWEEP_PHASE3_TIMEOUT:-300}"
+    local show_denylist=false
 
     # Parse agent-sweep specific arguments
     local arg
     for arg in "${ARGS[@]}"; do
         case "$arg" in
             --with-release) with_release=true ;;
+            --show-denylist) show_denylist=true ;;
             -j[0-9]*) parallel="${arg#-j}" ;;
             --parallel=*) parallel="${arg#--parallel=}" ;;
             --repos=*) repos_filter="${arg#--repos=}" ;;
@@ -22189,11 +28094,33 @@ cmd_agent_sweep() {
             --phase1-timeout=*) phase1_timeout="${arg#--phase1-timeout=}" ;;
             --phase2-timeout=*) phase2_timeout="${arg#--phase2-timeout=}" ;;
             --phase3-timeout=*) phase3_timeout="${arg#--phase3-timeout=}" ;;
-            --json) json_output=true ;;
+            --json) ;;  # Resolved global format decides JSON/TOON/text precedence.
             --verbose|-v) VERBOSE=true; LOG_LEVEL=1 ;;
             --debug|-d) DEBUG=true; VERBOSE=true; LOG_LEVEL=2 ;;
+            *) log_error "Unknown agent-sweep option: $arg"; return 4 ;;
         esac
     done
+
+    # List the active denylist patterns, one per line (or JSON), and stop
+    if [[ "$show_denylist" == true ]]; then
+        if [[ "$json_output" == true ]]; then
+            local -a patterns_json=()
+            local pattern
+            while IFS= read -r pattern; do
+                [[ -n "$pattern" ]] || continue
+                patterns_json+=("$(printf '"%s"' "$(json_escape "$pattern")")")
+            done < <(get_denylist_patterns)
+            local patterns_csv=""
+            if [[ ${#patterns_json[@]} -gt 0 ]]; then
+                local IFS=,
+                patterns_csv="${patterns_json[*]}"
+            fi
+            printf '{"mode":"denylist","patterns":[%s]}\n' "$patterns_csv"
+        else
+            get_denylist_patterns
+        fi
+        return 0
+    fi
 
     # Validate parallel count
     if ! [[ "$parallel" =~ ^[1-9][0-9]*$ ]]; then
@@ -22235,14 +28162,14 @@ cmd_agent_sweep() {
     # Concurrent instance lock
     local lock_dir="$state_dir/instance.lock"
 
-    # Helper to release lock - only called within cmd_agent_sweep where state_dir is in scope
-    # Note: The EXIT trap uses inline expansion instead of this function to avoid scope issues
+    # Helper for early returns while cmd_agent_sweep's state_dir is in scope.
+    # The EXIT trap uses the persistent instance-lock variables instead.
     release_lock() {
         rm -f "$state_dir/instance.lock/pid" 2>/dev/null
-        rmdir "$state_dir/instance.lock" 2>/dev/null || true
+        dir_lock_release "$state_dir/instance.lock"
     }
 
-    if ! mkdir "$lock_dir" 2>/dev/null; then
+    if ! dir_lock_try_acquire "$lock_dir"; then
         local existing_pid
         existing_pid=$(cat "$lock_dir/pid" 2>/dev/null || echo "unknown")
         log_error "Another agent-sweep is already running (PID: $existing_pid)"
@@ -22252,9 +28179,7 @@ cmd_agent_sweep() {
     echo $$ > "$lock_dir/pid"
     AGENT_SWEEP_INSTANCE_LOCK_DIR="$lock_dir"
     AGENT_SWEEP_INSTANCE_LOCK_BASE="$state_dir"
-    # Use double quotes to expand lock_dir at trap definition time (not execution time)
-    # shellcheck disable=SC2064
-    trap "rm -f '$lock_dir/pid' 2>/dev/null; rmdir '$lock_dir' 2>/dev/null || true" EXIT
+    trap 'release_agent_sweep_instance_lock' EXIT
     log_debug "Acquired instance lock: $lock_dir (PID: $$)"
 
     # Check ntm availability
@@ -22288,7 +28213,10 @@ cmd_agent_sweep() {
     for repo_spec in "${repos[@]}"; do
         repo_path=$(repo_spec_to_path "$repo_spec")
         if [[ -d "$repo_path" ]] && has_uncommitted_changes "$repo_path"; then
-            if [[ -z "$repos_filter" ]] || [[ "$repo_spec" == *"$repos_filter"* ]]; then
+            # A glob matches the repo name, owner/repo, spec or local path;
+            # plain text matches anywhere in the spec.
+            if repo_matches_filter "$repos_filter" "$repo_spec" "$(get_repo_name "$repo_spec")" \
+                "${repo_path##*/}" "$(repo_spec_to_github_id "$repo_spec")" "$repo_path"; then
                 dirty_repos+=("$repo_spec")
                 log_debug "Found dirty repo: $(get_repo_name "$repo_spec")"
             fi
@@ -22316,6 +28244,7 @@ cmd_agent_sweep() {
             for repo_spec in "${dirty_repos[@]}"; do
                 log_info "  - $(get_repo_name "$repo_spec")"
             done
+            log_info "Would run up to $parallel agents in parallel"
         fi
         release_lock
         return 0
@@ -23129,8 +29058,7 @@ cmd_robot_docs() {
 }
 
 _robot_docs_quickstart() {
-    cat << 'QSJSON'
-{
+    printf '%s\n' '{
   "description": "ru (repo_updater) synchronizes GitHub repositories to a local projects directory.",
   "install": "curl -fsSL https://raw.githubusercontent.com/arosl/repo_updater/main/install.sh | bash",
   "first_run": [
@@ -23143,14 +29071,12 @@ _robot_docs_quickstart() {
   "repo_lists": "~/.config/ru/repos.d/*.txt",
   "projects_dir": "/data/projects (default, override with RU_PROJECTS_DIR)",
   "prerequisites": ["git", "gh (optional, for private repos)"],
-  "optional_deps": ["gum (beautiful TUI)", "tru (TOON output format)"]
-}
-QSJSON
+  "optional_deps": ["gum (beautiful TUI)", "toon or tru from toon_rust (TOON output format)"]
+}'
 }
 
 _robot_docs_commands() {
-    cat << 'CMDJSON'
-{
+    printf '%s\n' '{
   "commands": [
     {
       "name": "sync",
@@ -23188,15 +29114,20 @@ _robot_docs_commands() {
       "description": "Add a repository to your sync list",
       "args": ["<owner/repo>"],
       "flags": [
+        {"flag": "--public", "description": "Add to public.txt (default)"},
         {"flag": "--private", "description": "Add to private.txt instead of public.txt"},
         {"flag": "--from-cwd", "description": "Detect repo from current working directory"},
-        {"flag": "--group NAME", "description": "Clone into a NAME/ subfolder of the layout path (writes 'owner/repo in NAME')"}
+        {"flag": "--group NAME", "description": "Clone into a NAME/ subfolder of the layout path (writes '\''owner/repo in NAME'\'')"}
       ]
     },
     {
       "name": "remove",
       "description": "Remove a repository from your sync list",
-      "args": ["<owner/repo>"]
+      "args": ["<owner/repo>"],
+      "flags": [
+        {"flag": "--public", "description": "Remove from public.txt only"},
+        {"flag": "--private", "description": "Remove from private.txt only"}
+      ]
     },
     {
       "name": "list",
@@ -23216,15 +29147,17 @@ _robot_docs_commands() {
     },
     {
       "name": "self-update",
-      "description": "Update ru to the latest version from GitHub"
+      "description": "Update ru to the latest version from GitHub",
+      "flags": [
+        {"flag": "--check", "description": "Check for updates without installing"}
+      ]
     },
     {
       "name": "config",
       "description": "Show or set configuration values",
       "flags": [
         {"flag": "--print", "description": "Print current config"},
-        {"flag": "--set=KEY=VALUE", "description": "Set a config value"},
-        {"flag": "--check", "description": "Validate configuration"}
+        {"flag": "--set KEY=VALUE, --set=KEY=VALUE", "description": "Set a config value"}
       ]
     },
     {
@@ -23238,9 +29171,13 @@ _robot_docs_commands() {
     },
     {
       "name": "import",
-      "description": "Import repos from file with auto visibility detection",
-      "args": ["<file>"],
+      "description": "Import repos from files or GitHub with auto visibility detection",
+      "args": ["[file...]"],
       "flags": [
+        {"flag": "--stars", "description": "Import the repos you starred on GitHub"},
+        {"flag": "--org=NAME", "description": "Import the repos of an organization (repeatable)"},
+        {"flag": "--user=NAME", "description": "Import the repos of a user (repeatable)"},
+        {"flag": "--limit=N", "description": "Read at most N repos from each GitHub source"},
         {"flag": "--public", "description": "Force all repos as public"},
         {"flag": "--private", "description": "Force all repos as private"},
         {"flag": "--dry-run", "description": "Preview import without modifying config"}
@@ -23252,29 +29189,79 @@ _robot_docs_commands() {
       "flags": [
         {"flag": "--plan", "description": "Generate review plans only (default)"},
         {"flag": "--apply", "description": "Execute approved plans"},
+        {"flag": "--dashboard", "description": "Launch interactive review dashboard TUI"},
         {"flag": "--analytics", "description": "Show review metrics dashboard"},
         {"flag": "--basic", "description": "Use basic question TUI"},
         {"flag": "--mode=MODE", "description": "Driver: auto, ntm, or local"},
-        {"flag": "--repos=PATTERN", "description": "Filter repos by pattern"},
+        {"flag": "--parallel=N, -jN", "description": "Concurrent review sessions (default: 4)"},
+        {"flag": "--repos=PATTERN", "description": "Filter repos by glob (or plain-text substring)"},
         {"flag": "--priority=LEVEL", "description": "Min priority: all, critical, high, normal, low"},
         {"flag": "--skip-days=N", "description": "Skip recently reviewed repos (default: 7)"},
         {"flag": "--dry-run", "description": "Discovery only"},
         {"flag": "--status", "description": "Show review lock/checkpoint status"},
         {"flag": "--resume", "description": "Resume interrupted review"},
-        {"flag": "--push", "description": "Allow pushing changes (with --apply)"}
+        {"flag": "--push", "description": "Allow pushing changes (with --apply)"},
+        {"flag": "--auto-answer=POLICY", "description": "Auto-answer policy in non-interactive mode (auto|skip|fail)"},
+        {"flag": "--invalidate-cache=R", "description": "Invalidate digest cache for repo(s) or all"},
+        {"flag": "--max-repos=N", "description": "Limit number of repos to review"},
+        {"flag": "--max-runtime=MIN", "description": "Time budget in minutes"},
+        {"flag": "--max-questions=N", "description": "Question budget before pausing"}
       ]
     },
     {
       "name": "ai-sync",
-      "description": "AI-assisted sync with intelligent conflict resolution"
+      "description": "Auto-commit dirty repositories using AI agents (via ntm)",
+      "flags": [
+        {"flag": "--dry-run", "description": "Preview dirty repos without starting AI sessions"},
+        {"flag": "--include=PATTERN", "description": "Only process matching repos (glob or substring)"},
+        {"flag": "--exclude=PATTERN", "description": "Skip matching repos (glob or substring)"},
+        {"flag": "--timeout=SEC", "description": "Per-repo timeout in seconds (default: 600)"},
+        {"flag": "--no-push", "description": "Commit changes without pushing"},
+        {"flag": "--agent=TYPE", "description": "Agent type: claude (default), codex, gemini, antigravity"},
+        {"flag": "--no-untracked", "description": "Ignore untracked files when scanning dirty repos"},
+        {"flag": "--sequential", "description": "Process repositories sequentially (default)"}
+      ]
     },
     {
       "name": "dep-update",
-      "description": "Update dependencies across managed repositories"
+      "description": "Update dependencies across managed repositories using AI agents",
+      "flags": [
+        {"flag": "--dry-run", "description": "Show outdated dependencies without updating"},
+        {"flag": "--manager=NAME", "description": "Filter by package manager (npm, cargo, go, composer, etc.)"},
+        {"flag": "--include=PATTERN", "description": "Only update deps matching regex pattern"},
+        {"flag": "--exclude=PATTERN", "description": "Skip deps matching regex pattern"},
+        {"flag": "--major", "description": "Include major version updates (default: skip major)"},
+        {"flag": "--test-cmd=CMD", "description": "Custom test command (overrides auto-detection)"},
+        {"flag": "--max-fix-attempts=N", "description": "Max fix iterations per dependency (default: 5)"},
+        {"flag": "--no-push", "description": "Commit verified updates without pushing"},
+        {"flag": "--repo=PATH", "description": "Process single repo only (default: all configured repos)"},
+        {"flag": "--agent=TYPE", "description": "Agent type: claude (default), codex, gemini, antigravity"},
+        {"flag": "--timeout=SEC", "description": "Per-repo timeout in seconds (default: 900)"}
+      ]
     },
     {
       "name": "agent-sweep",
-      "description": "Automated multi-agent review sweep across repos"
+      "description": "Automated multi-agent review sweep across repos",
+      "flags": [
+        {"flag": "--dry-run", "description": "Preview which repos would be processed"},
+        {"flag": "--parallel N, -jN", "description": "Process N repos concurrently (default: 1)"},
+        {"flag": "--repos=PATTERN", "description": "Filter repos: a glob, or plain text matched as a substring"},
+        {"flag": "--with-release", "description": "Include release step after commit"},
+        {"flag": "--resume", "description": "Resume an interrupted sweep"},
+        {"flag": "--restart", "description": "Clear previous state and start fresh"},
+        {"flag": "--keep-sessions", "description": "Keep tmux sessions after completion"},
+        {"flag": "--keep-sessions-on-fail", "description": "Keep sessions only on failure"},
+        {"flag": "--attach-on-fail", "description": "Attach to session on failure"},
+        {"flag": "--execution-mode=MODE", "description": "plan, apply or agent (default: agent)"},
+        {"flag": "--secret-scan=MODE", "description": "none, warn or block (default: warn)"},
+        {"flag": "--max-file-mb=N", "description": "Max staged file size in MB"},
+        {"flag": "--phase1-timeout=N", "description": "Phase 1 timeout in seconds (default: 300)"},
+        {"flag": "--phase2-timeout=N", "description": "Phase 2 timeout in seconds (default: 600)"},
+        {"flag": "--phase3-timeout=N", "description": "Phase 3 timeout in seconds (default: 300)"},
+        {"flag": "--show-denylist", "description": "List the active denylist patterns and exit"},
+        {"flag": "--verbose, -v", "description": "Verbose output"},
+        {"flag": "--debug, -d", "description": "Debug output (implies verbose)"}
+      ]
     },
     {
       "name": "fork-status",
@@ -23338,15 +29325,14 @@ _robot_docs_commands() {
     {"flag": "--stats", "description": "Show JSON vs TOON token stats on stderr"},
     {"flag": "-q, --quiet", "description": "Minimal output (errors only)"},
     {"flag": "--verbose", "description": "Detailed output"},
-    {"flag": "--non-interactive", "description": "Never prompt (for CI/automation)"}
+    {"flag": "--non-interactive", "description": "Never prompt (for CI/automation)"},
+    {"flag": "--schema", "description": "Output JSON schemas (shortcut for robot-docs schemas)"}
   ]
-}
-CMDJSON
+}'
 }
 
 _robot_docs_examples() {
-    cat << 'EXJSON'
-{
+    printf '%s\n' '{
   "examples": [
     {
       "title": "Basic sync workflow",
@@ -23362,7 +29348,7 @@ _robot_docs_examples() {
         {"command": "ru status --json", "description": "Get repo status as JSON"},
         {"command": "ru list --json", "description": "Get repo list as JSON"},
         {"command": "ru sync --json", "description": "Get sync results as JSON"},
-        {"command": "ru status --json | jq '.data.repos[] | select(.dirty==true)'", "description": "Find dirty repos"}
+        {"command": "ru status --json | jq '\''.data.repos[] | select(.dirty==true)'\''", "description": "Find dirty repos"}
       ]
     },
     {
@@ -23396,7 +29382,7 @@ _robot_docs_examples() {
       "title": "Fork management",
       "commands": [
         {"command": "ru fork-status", "description": "Show fork sync status for all repos with upstream"},
-        {"command": "ru fork-status --repos='owner/*'", "description": "Check forks matching pattern"},
+        {"command": "ru fork-status --repos='\''owner/*'\''", "description": "Check forks matching pattern"},
         {"command": "ru fork-sync", "description": "Sync all forks with upstream (ff-only)"},
         {"command": "ru fork-sync --rebase", "description": "Rebase local work onto upstream"},
         {"command": "ru fork-clean", "description": "Clean main branch pollution (creates rescue branch)"},
@@ -23411,13 +29397,11 @@ _robot_docs_examples() {
       ]
     }
   ]
-}
-EXJSON
+}'
 }
 
 _robot_docs_exit_codes() {
-    cat << 'ECJSON'
-{
+    printf '%s\n' '{
   "exit_codes": [
     {"code": 0, "meaning": "Success", "description": "All operations completed without error"},
     {"code": 1, "meaning": "Partial failure", "description": "Some repos failed during sync/status (others succeeded)"},
@@ -23426,13 +29410,11 @@ _robot_docs_exit_codes() {
     {"code": 4, "meaning": "Invalid arguments", "description": "Bad command-line arguments, unknown command, or invalid options"},
     {"code": 5, "meaning": "Interrupted", "description": "Previous sync was interrupted; use --resume to continue or --restart to begin fresh"}
   ]
-}
-ECJSON
+}'
 }
 
 _robot_docs_formats() {
-    cat << 'FMJSON'
-{
+    printf '%s\n' '{
   "output_formats": [
     {
       "name": "text",
@@ -23456,10 +29438,10 @@ _robot_docs_formats() {
     },
     {
       "name": "toon",
-      "description": "Token-Optimized Object Notation (binary, requires tru)",
+      "description": "Token-Optimized Object Notation (requires the toon_rust CLI: toon, or tru before v0.2)",
       "flag": "--format toon",
       "stream": "stdout for encoded data, stderr for diagnostics",
-      "notes": "Falls back to JSON if tru binary not available. Use --stats to compare token counts."
+      "notes": "ru calls the installed CLI directly; a TOON_SH_PATH helper defining toon_encode overrides it. Falls back to JSON with a warning when neither toon nor tru is installed. Use --stats to compare token counts."
     }
   ],
   "environment_variables": [
@@ -23467,23 +29449,51 @@ _robot_docs_formats() {
     {"var": "TOON_DEFAULT_FORMAT", "description": "Override default format with TOON preference"},
     {"var": "TOON_STATS", "description": "Set to 1 to show token stats on stderr"}
   ]
-}
-FMJSON
+}'
 }
 
 _robot_docs_schemas() {
-    cat << 'SCJSON'
-{
+    # Keep this literal out of a here-document: macOS pipe sizing can block
+    # Bash before a here-document's consumer starts reading.
+    printf '%s\n' '{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "JSON Schema definitions for ru command outputs. All JSON outputs share the same envelope wrapper.",
+  "allOf": [
+    {"$ref":"#/envelope"},
+    {"anyOf":[
+      {"properties":{"data":{"type":"object","required":["status"],"properties":{"status":{"const":"help"}},"maxProperties":1}}},
+      {"allOf":[
+        {"if":{"properties":{"command":{"const":"sync"}}},"then":{"properties":{"data":{"anyOf":[{"$ref":"#/commands/sync/data_schema"},{"$ref":"#/commands/error/data_schema"}]}}}},
+        {"if":{"properties":{"command":{"const":"status"}}},"then":{"properties":{"data":{"anyOf":[{"$ref":"#/commands/status/data_schema"},{"$ref":"#/commands/error/data_schema"}]}}}},
+        {"if":{"properties":{"command":{"const":"list"}}},"then":{"properties":{"data":{"anyOf":[{"$ref":"#/commands/list/data_schema"},{"$ref":"#/commands/error/data_schema"}]}}}},
+        {"if":{"properties":{"command":{"const":"doctor"}}},"then":{"properties":{"data":{"anyOf":[{"$ref":"#/commands/doctor/data_schema"},{"$ref":"#/commands/error/data_schema"}]}}}},
+        {"if":{"properties":{"command":{"const":"config"}}},"then":{"properties":{"data":{"anyOf":[{"$ref":"#/commands/config/data_schema"},{"$ref":"#/commands/error/data_schema"}]}}}},
+        {"if":{"properties":{"command":{"const":"prune"}}},"then":{"properties":{"data":{"anyOf":[{"$ref":"#/commands/prune/data_schema"},{"$ref":"#/commands/error/data_schema"}]}}}},
+        {"if":{"properties":{"command":{"const":"review"}}},"then":{"properties":{"data":{"anyOf":[{"$ref":"#/commands/review/data_schema"},{"$ref":"#/commands/error/data_schema"}]}}}},
+        {"if":{"properties":{"command":{"const":"agent-sweep"}}},"then":{"properties":{"data":{"anyOf":[{"$ref":"#/commands/agent-sweep/data_schema"},{"$ref":"#/commands/error/data_schema"}]}}}},
+        {"if":{"properties":{"command":{"const":"ai-sync"}}},"then":{"properties":{"data":{"anyOf":[{"$ref":"#/commands/ai-sync/data_schema"},{"$ref":"#/commands/error/data_schema"}]}}}},
+        {"if":{"properties":{"command":{"const":"dep-update"}}},"then":{"properties":{"data":{"anyOf":[{"$ref":"#/commands/dep-update/data_schema"},{"$ref":"#/commands/error/data_schema"}]}}}},
+        {"if":{"properties":{"command":{"const":"robot-docs"}}},"then":{"properties":{"data":{"anyOf":[{"$ref":"#/commands/robot-docs/data_schema"},{"$ref":"#/commands/error/data_schema"}]}}}},
+        {"if":{"properties":{"command":{"const":"fork-status"}}},"then":{"properties":{"data":{"anyOf":[{"$ref":"#/commands/fork-status/data_schema"},{"$ref":"#/commands/error/data_schema"}]}}}},
+        {"if":{"properties":{"command":{"const":"fork-sync"}}},"then":{"properties":{"data":{"anyOf":[{"$ref":"#/commands/fork-sync/data_schema"},{"$ref":"#/commands/error/data_schema"}]}}}},
+        {"if":{"properties":{"command":{"const":"fork-clean"}}},"then":{"properties":{"data":{"anyOf":[{"$ref":"#/commands/fork-clean/data_schema"},{"$ref":"#/commands/error/data_schema"}]}}}},
+        {"if":{"properties":{"command":{"const":"commit-sweep"}}},"then":{"properties":{"data":{"anyOf":[{"$ref":"#/commands/commit-sweep/data_schema"},{"$ref":"#/commands/error/data_schema"}]}}}},
+        {"if":{"properties":{"command":{"const":"init"}}},"then":{"properties":{"data":{"anyOf":[{"$ref":"#/commands/init/data_schema"},{"$ref":"#/commands/error/data_schema"}]}}}},
+        {"if":{"properties":{"command":{"const":"add"}}},"then":{"properties":{"data":{"anyOf":[{"$ref":"#/commands/add/data_schema"},{"$ref":"#/commands/error/data_schema"}]}}}},
+        {"if":{"properties":{"command":{"const":"remove"}}},"then":{"properties":{"data":{"anyOf":[{"$ref":"#/commands/remove/data_schema"},{"$ref":"#/commands/error/data_schema"}]}}}},
+        {"if":{"properties":{"command":{"const":"import"}}},"then":{"properties":{"data":{"anyOf":[{"$ref":"#/commands/import/data_schema"},{"$ref":"#/commands/error/data_schema"}]}}}}
+      ]}
+    ]}
+  ],
   "envelope": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "type": "object",
     "required": ["generated_at", "version", "output_format", "command", "data"],
     "properties": {
       "generated_at": {"type": "string", "format": "date-time", "description": "ISO 8601 UTC timestamp"},
-      "version": {"type": "string", "description": "ru version (semver)"},
+      "version": {"type": "string", "minLength": 1, "description": "ru version (semver)"},
       "output_format": {"type": "string", "enum": ["json", "toon"], "description": "Output format used"},
-      "command": {"type": "string", "description": "Command that produced the output"},
+      "command": {"type": "string", "minLength": 1, "description": "Command that produced the output"},
       "data": {"type": "object", "description": "Command-specific payload (see per-command schemas)"},
       "_meta": {
         "type": "object",
@@ -23510,7 +29520,7 @@ _robot_docs_schemas() {
               "properties": {
                 "repo": {"type": "string", "description": "Repository identifier (owner/name)"},
                 "path": {"type": "string", "description": "Local filesystem path"},
-                "status": {"type": "string", "enum": ["current", "behind", "ahead", "diverged", "missing", "not_git", "no_upstream"], "description": "Sync status relative to remote"},
+                "status": {"type": "string", "enum": ["current", "behind", "ahead", "diverged", "missing", "not_git", "no_upstream", "fetch_failed"], "description": "Sync status relative to remote"},
                 "branch": {"type": "string", "description": "Current branch name"},
                 "ahead": {"type": "integer", "description": "Commits ahead of remote"},
                 "behind": {"type": "integer", "description": "Commits behind remote"},
@@ -23578,15 +29588,212 @@ _robot_docs_schemas() {
             "type": "array",
             "items": {
               "type": "object",
-              "required": ["repo", "status"],
+              "required": ["name", "action", "status", "duration", "message", "path"],
               "properties": {
-                "repo": {"type": "string"},
-                "status": {"type": "string", "enum": ["cloned", "pulled", "up-to-date", "skipped", "failed", "dirty"]},
-                "detail": {"type": "string", "description": "Additional context for the status"},
-                "duration_ms": {"type": "integer"}
+                "name": {"type": "string"},
+                "action": {"type": "string"},
+                "status": {"type": "string"},
+                "message": {"type": "string", "description": "Additional context for the status"},
+                "duration": {"type": "integer", "minimum": 0},
+                "path": {"type": "string"}
               }
             }
           }
+        }
+      }
+    },
+    "doctor": {
+      "description":"Output of ru doctor --json, including diagnostics with exit 3",
+      "data_schema":{
+        "type":"object","required":["issues","tools","config","projects","review"],
+        "properties":{
+          "issues":{"type":"integer","minimum":0},
+          "tools":{"type":"object","required":["git","gh","gum","ntm","claude"]},
+          "config":{"type":"object","required":["path","exists","repo_count"],"properties":{"path":{"type":"string"},"exists":{"type":"boolean"},"repo_count":{"type":"integer","minimum":0}}},
+          "projects":{"type":"object","required":["path","exists","writable"],"properties":{"path":{"type":"string"},"exists":{"type":"boolean"},"writable":{"type":"boolean"}}},
+          "review":{"type":"object","required":["checked","issues"],"properties":{"checked":{"type":"boolean"},"issues":{"type":"integer","minimum":0}}}
+        }
+      }
+    },
+    "config": {
+      "description":"Resolved configuration or the actual assignment made by ru config --json",
+      "data_schema":{
+        "type":"object","required":["config_file"],"properties":{"config_file":{"type":"string"}},
+        "oneOf":[
+          {"required":["resolved","file_contents"],"properties":{"resolved":{"type":"object","required":["PROJECTS_DIR","LAYOUT","UPDATE_STRATEGY","AUTOSTASH","PARALLEL"],"additionalProperties":{"type":"string"}},"file_contents":{"type":"string"}}},
+          {"required":["set"],"properties":{"set":{"type":"object","required":["key","value"],"properties":{"key":{"type":"string"},"value":{"type":"string"}}}}}
+        ]
+      }
+    },
+    "prune": {
+      "description":"Inventory and actual prune operations, including dry runs and refusals",
+      "data_schema":{
+        "type":"object","required":["mode","total","orphans","inventory_complete","completed","kept","aborted","operations","error"],
+        "properties":{
+          "mode":{"enum":["list","archive","delete"]},"dry_run":{"type":"boolean"},"total":{"type":"integer","minimum":0},
+          "orphans":{"type":"array","items":{"type":"object","required":["path"],"properties":{"path":{"type":"string"}}}},
+          "inventory_complete":{"type":"boolean"},"completed":{"type":"integer","minimum":0},"kept":{"type":"integer","minimum":0},"aborted":{"type":"boolean"},
+          "operations":{"type":"array","items":{"type":"object","required":["path","status","destination"],"properties":{"path":{"type":"string"},"status":{"type":"string"},"destination":{"type":"string"}}}},
+          "error":{"type":["object","null"]}
+        }
+      }
+    },
+    "review": {
+      "description":"Status, discovery, analytics, orchestration and application payloads",
+      "data_schema":{
+        "type":"object",
+        "oneOf":[
+          {"required":["mode","lock","checkpoint","state"],"properties":{"mode":{"const":"status"},"lock":{"type":"object","required":["supported","held","info_file_exists","info"],"properties":{"supported":{"type":"boolean"},"held":{"type":["boolean","null"]},"info_file_exists":{"type":"boolean"},"info":{"type":"object"}}},"checkpoint":{"type":"object","required":["exists","repos_total","repos_completed","repos_pending","questions_pending"],"properties":{"exists":{"type":"boolean"},"repos_total":{"type":["integer","null"]},"repos_completed":{"type":["integer","null"]},"repos_pending":{"type":["integer","null"]},"questions_pending":{"type":["integer","null"]}}},"state":{"type":"object","required":["exists"],"properties":{"exists":{"type":"boolean"}}}}},
+          {"required":["mode","run_id","summary","items"],"properties":{"mode":{"const":"discovery"},"run_id":{"type":"string"},"summary":{"type":"object","required":["items_found","by_type"],"properties":{"items_found":{"type":"integer","minimum":0},"by_type":{"type":"object"}}},"items":{"type":"array","items":{"type":"object"}}}},
+          {"required":["mode","period","metrics"],"properties":{"mode":{"const":"analytics"},"period":{"type":"string"},"metrics":{"type":["object","null"]}}},
+          {"required":["mode","run_id","dry_run","summary","results","error"],"properties":{"mode":{"const":"apply"},"run_id":{"type":"string"},"dry_run":{"type":"boolean"},"summary":{"type":"object","required":["total","succeeded","failed"]},"results":{"type":"array"},"error":{"type":["string","null"]}}},
+          {"required":["mode","run_id","status","exit_code","summary","repos"],"properties":{"mode":{"enum":["plan","apply"]},"run_id":{"type":"string"},"status":{"type":"string"},"exit_code":{"type":"integer"},"summary":{"type":"object"},"repos":{"type":"object"}}},
+          {"required":["status"],"properties":{"status":{"const":"success"}},"maxProperties":1}
+        ]
+      }
+    },
+    "agent-sweep": {
+      "description":"Dirty-repository preview, empty inventory, or the completed sweep summary",
+      "data_schema":{
+        "type":"object",
+        "oneOf":[
+          {"required":["mode","repos"],"properties":{"mode":{"const":"dry-run"},"repos":{"type":"array","items":{"type":"string"}}}},
+          {"required":["mode","patterns"],"properties":{"mode":{"const":"denylist"},"patterns":{"type":"array","items":{"type":"string"}}}},
+          {"required":["status","message","repos_processed"],"properties":{"status":{"const":"success"},"message":{"type":"string"},"repos_processed":{"const":0}}},
+          {"required":["timestamp","run_id","duration_seconds","summary","artifacts_dir","repos"],"properties":{
+            "timestamp":{"type":"string"},"run_id":{"type":"string"},"duration_seconds":{"type":"integer","minimum":0},
+            "summary":{"type":"object","required":["total","succeeded","failed","skipped"]},"artifacts_dir":{"type":"string"},
+            "repos":{"type":"array","items":{"type":"object","required":["name","status","duration","error","session"],"properties":{
+              "name":{"type":"string"},"status":{"type":"string"},"duration":{"type":"integer","minimum":0},"error":{"type":"string"},"session":{"type":"string"}
+            }}}
+          }},
+          {"required":["status"],"properties":{"status":{"const":"success"}},"maxProperties":1}
+        ]
+      }
+    },
+    "ai-sync": {
+      "description":"Per-repository AI sync outcomes or pending dry-run paths",
+      "data_schema":{
+        "type":"object","required":["total","succeeded","failed","repos"],
+        "properties":{"mode":{"const":"dry-run"},"total":{"type":"integer","minimum":0},"succeeded":{"type":"integer","minimum":0},"failed":{"type":"integer","minimum":0},"repos":{"type":"array","items":{"type":"object","required":["status"],"properties":{"repo":{"type":"string"},"path":{"type":"string"},"status":{"type":"string"}},"anyOf":[{"required":["repo"]},{"required":["path"]}]}}}
+      }
+    },
+    "dep-update": {
+      "description":"Actual update outcomes, pending dependency previews, and skipped counts",
+      "data_schema":{
+        "type":"object","required":["processed","updated","failed","skipped","results"],
+        "properties":{"processed":{"type":"integer","minimum":0},"updated":{"type":"integer","minimum":0},"failed":{"type":"integer","minimum":0},"skipped":{"type":"integer","minimum":0},"results":{"type":"array","items":{"type":"object","required":["repo","status"],"properties":{"repo":{"type":"string"},"status":{"type":"string"},"outdated":{"type":"object","required":["total_outdated","results"]},"deps_outdated_before":{"type":"integer","minimum":0,"description":"Requested dependency records after discovery and filtering"},"deps_updated":{"type":"integer","minimum":0,"description":"Updates independently verified, tested and promoted into the original repository"},"dependencies":{"type":"array","items":{"type":"object","required":["manager","name","status"],"properties":{"manager":{"type":"string"},"name":{"type":"string"},"status":{"enum":["updated","skipped","failed","reverted","unverified"]},"before_version":{"type":["string","null"]},"actual_version":{"type":["string","null"]},"requested_version":{"type":"string"},"verified_head":{"type":"string"},"tests":{"type":["object","null"]},"evidence_dir":{"type":"string"}}}},"publication":{"type":"object"},"error":{"type":"string"}}}}}
+      }
+    },
+    "robot-docs": {
+      "description":"Machine documentation topic with its schema version and content",
+      "data_schema":{
+        "type":"object","required":["schema_version","topic"],
+        "properties":{"schema_version":{"const":"1.0.0"},"topic":{"enum":["quickstart","commands","examples","exit-codes","formats","schemas","all"]}},
+        "oneOf":[{"required":["content"],"properties":{"topic":{"not":{"const":"all"}},"content":{"type":"object"}}},{"required":["quickstart","commands","examples","exit_codes","formats","schemas"],"properties":{"topic":{"const":"all"}}}]
+      }
+    },
+    "fork-status": {
+      "description":"Fork position against upstream for each configured repository with an upstream remote",
+      "data_schema":{
+        "type":"object","required":["total","checked","skipped","synced","behind","diverged","polluted","repos"],
+        "properties":{
+          "total":{"type":"integer","minimum":0},"checked":{"type":"integer","minimum":0},"skipped":{"type":"integer","minimum":0},
+          "synced":{"type":"integer","minimum":0},"behind":{"type":"integer","minimum":0},"diverged":{"type":"integer","minimum":0},"polluted":{"type":"integer","minimum":0},
+          "repos":{"type":"array","items":{"type":"object","required":["repo","path","upstream_branch","ahead","behind","status","dirty","polluted"],"properties":{
+            "repo":{"type":"string"},"path":{"type":"string"},"upstream_branch":{"type":"string"},"ahead":{"type":"integer","minimum":0},"behind":{"type":"integer","minimum":0},
+            "status":{"type":"string"},"dirty":{"type":"boolean"},"polluted":{"type":"boolean"}
+          }}}
+        }
+      }
+    },
+    "fork-sync": {
+      "description":"Fork synchronization counts and the recorded outcome of each repository, including dry runs",
+      "data_schema":{
+        "type":"object","required":["total","checked","synced","skipped","failed","dry_run","strategy","upstream_remote","repos"],
+        "properties":{
+          "total":{"type":"integer","minimum":0},"checked":{"type":"integer","minimum":0},"synced":{"type":"integer","minimum":0},
+          "skipped":{"type":"integer","minimum":0},"failed":{"type":"integer","minimum":0},"dry_run":{"type":"boolean"},
+          "strategy":{"type":"string"},"upstream_remote":{"type":"string"},
+          "repos":{"type":"array","items":{"type":"object","required":["repo","path","action","status","message"],"properties":{
+            "repo":{"type":"string"},"path":{"type":"string"},"action":{"const":"fork-sync"},
+            "status":{"enum":["dry-run","synced","current","skipped","failed"]},"message":{"type":"string"}
+          }}}
+        }
+      }
+    },
+    "fork-clean": {
+      "description":"Fork cleanup summary and the recorded outcome of each repository, including dry runs",
+      "data_schema":{
+        "type":"object","required":["summary","dry_run","results","error"],
+        "properties":{
+          "summary":{"type":"object","required":["configured","checked","cleaned","rescued","failed","skipped","removed_commits","retained_commits","counts_complete"],"properties":{
+            "configured":{"type":"integer","minimum":0},"checked":{"type":"integer","minimum":0},"cleaned":{"type":"integer","minimum":0},
+            "rescued":{"type":"integer","minimum":0},"failed":{"type":"integer","minimum":0},"skipped":{"type":"integer","minimum":0},
+            "removed_commits":{"type":"integer","minimum":0},"retained_commits":{"type":"integer","minimum":0},"counts_complete":{"type":"boolean"}
+          }},
+          "dry_run":{"type":"boolean"},
+          "results":{"type":"array","items":{"type":"object","required":["repo","path","action","status","message"],"properties":{
+            "repo":{"type":"string"},"path":{"type":"string"},"action":{"const":"fork-clean"},"status":{"type":"string"},"message":{"type":"string"}
+          }}},
+          "error":{"type":["string","null"]}
+        }
+      }
+    },
+    "commit-sweep": {
+      "description":"Dirty-repository scan and planned or executed commit counts",
+      "data_schema":{
+        "type":"object","required":["summary","mode"],
+        "properties":{
+          "summary":{"type":"object","required":["repos_scanned","repos_dirty","repos_clean","planned_commits","commits_succeeded","commits_failed"],"properties":{
+            "repos_scanned":{"type":"integer","minimum":0},"repos_dirty":{"type":"integer","minimum":0},"repos_clean":{"type":"integer","minimum":0},
+            "planned_commits":{"type":"integer","minimum":0},"commits_succeeded":{"type":"integer","minimum":0},"commits_failed":{"type":"integer","minimum":0}
+          }},
+          "mode":{"enum":["dry-run","execute"]}
+        }
+      }
+    },
+    "init": {
+      "description":"The configuration directory and whether this run created it",
+      "data_schema":{
+        "type":"object","required":["config_dir","created","example_added"],
+        "properties":{"config_dir":{"type":"string","minLength":1},"created":{"type":"boolean"},"example_added":{"type":"boolean"}}
+      }
+    },
+    "add": {
+      "description":"Repositories added, already configured, or rejected as invalid specs",
+      "data_schema":{
+        "type":"object","required":["list","added","already_configured","invalid"],
+        "properties":{
+          "list":{"enum":["public","private"]},
+          "added":{"type":"array","items":{"type":"object","required":["repo","list"],"properties":{"repo":{"type":"string"},"list":{"enum":["public","private"]}}}},
+          "already_configured":{"type":"array","items":{"type":"object","required":["repo","matches","list"],"properties":{"repo":{"type":"string"},"matches":{"type":"string"},"list":{"enum":["public","private"]}}}},
+          "invalid":{"type":"array","items":{"type":"object","required":["repo","reason"],"properties":{"repo":{"type":"string"},"reason":{"enum":["invalid_format","invalid_group","conflicting_group"]}}}}
+        }
+      }
+    },
+    "remove": {
+      "description":"Repositories removed, not found in any list, or rejected as invalid specs",
+      "data_schema":{
+        "type":"object","required":["removed","not_found","invalid"],
+        "properties":{
+          "removed":{"type":"array","items":{"type":"object","required":["repo","list"],"properties":{"repo":{"type":"string"},"list":{"type":"string"}}}},
+          "not_found":{"type":"array","items":{"type":"string"}},
+          "invalid":{"type":"array","items":{"type":"object","required":["repo","reason"],"properties":{"repo":{"type":"string"},"reason":{"const":"invalid_format"}}}}
+        }
+      }
+    },
+    "import": {
+      "description":"Imported counts by visibility, duplicates, invalid lines and lookup errors, including dry runs",
+      "data_schema":{
+        "type":"object","required":["dry_run","imported","duplicates","invalid","errors","total_lines"],
+        "properties":{
+          "dry_run":{"type":"boolean"},
+          "imported":{"type":"object","required":["public","private"],"properties":{"public":{"type":"integer","minimum":0},"private":{"type":"integer","minimum":0}}},
+          "duplicates":{"type":"integer","minimum":0},
+          "invalid":{"type":"array","items":{"type":"string"}},
+          "errors":{"type":"array","items":{"type":"object","required":["repo","error"],"properties":{"repo":{"type":"string"},"error":{"type":"string"}}}},
+          "total_lines":{"type":"integer","minimum":0}
         }
       }
     },
@@ -23596,7 +29803,7 @@ _robot_docs_schemas() {
         "type": "object",
         "required": ["error"],
         "properties": {
-          "error": {"type": "string", "description": "Human-readable error message"},
+          "error": {"oneOf":[{"type":"string","minLength":1},{"type":"object","required":["reason"],"properties":{"reason":{"type":"string","minLength":1},"code":{"type":"integer"},"command_exit_code":{"type":"integer"}}}], "description": "Failure string or typed diagnostic"},
           "code": {"type": "integer", "description": "Exit code"},
           "command": {"type": "string", "description": "Command that failed"},
           "details": {"type": "string", "description": "Additional error context"}
@@ -23604,8 +29811,7 @@ _robot_docs_schemas() {
       }
     }
   }
-}
-SCJSON
+}'
 }
 
 #==============================================================================
@@ -23613,11 +29819,29 @@ SCJSON
 #==============================================================================
 
 main() {
+    CLI_INITIALIZING=true
     # Show quick menu if run with no arguments
     if [[ $# -eq 0 ]]; then
         show_quick_menu
         exit 0
     fi
+
+    # Remember the requested transport for errors that stop parsing before a
+    # later format flag. Normal parsing still determines ordinary precedence.
+    CLI_REQUESTED_FORMAT=""
+    local format_arg format_value_pending=false
+    for format_arg in "$@"; do
+        if [[ "$format_value_pending" == true ]]; then
+            CLI_REQUESTED_FORMAT="$format_arg"
+            format_value_pending=false
+            continue
+        fi
+        case "$format_arg" in
+            --json) CLI_REQUESTED_FORMAT=json ;;
+            --format) format_value_pending=true ;;
+            --format=*) CLI_REQUESTED_FORMAT="${format_arg#--format=}" ;;
+        esac
+    done
 
     # Initialize
     ARGS=()
@@ -23629,6 +29853,7 @@ main() {
     # Create results file for this run
     RESULTS_FILE=$(mktemp_file) || { log_error "Failed to create temp file"; exit 3; }
     RESULTS_LOCK_DIR="${RESULTS_FILE}.lock.d"
+    CLI_INITIALIZING=false
 
     # Dispatch to command
     case "$COMMAND" in
@@ -23643,11 +29868,11 @@ main() {
         config)     cmd_config ;;
         prune)      cmd_prune ;;
         import)     cmd_import ;;
-        review)     cmd_review ;;
-        agent-sweep) cmd_agent_sweep ;;
-        ai-sync)    cmd_ai_sync ;;
-        dep-update) cmd_dep_update ;;
-        robot-docs) cmd_robot_docs ;;
+        review)     run_structured_workflow review cmd_review ;;
+        agent-sweep) run_structured_workflow agent-sweep cmd_agent_sweep ;;
+        ai-sync)    run_structured_workflow ai-sync cmd_ai_sync ;;
+        dep-update) run_structured_workflow dep-update cmd_dep_update ;;
+        robot-docs) run_structured_workflow robot-docs cmd_robot_docs ;;
         fork-status) cmd_fork_status ;;
         fork-sync)   cmd_fork_sync ;;
         fork-clean)  cmd_fork_clean ;;
@@ -23655,6 +29880,7 @@ main() {
         *)
             log_error "Unknown command: $COMMAND"
             show_help
+            [[ "$JSON_OUTPUT" != true ]] || emit_structured "$(build_json_envelope "$COMMAND" '{"error":{"reason":"unknown_command"}}' '{"exit_code":4}')"
             exit 4
             ;;
     esac
@@ -23664,4 +29890,6 @@ main() {
 # RUN MAIN
 #==============================================================================
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi

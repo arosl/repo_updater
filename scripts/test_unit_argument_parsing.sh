@@ -12,6 +12,10 @@
 #   - Subcommand options passed to ARGS
 #   - Positional arguments passed to ARGS
 #   - Short and long flag equivalence
+#   - Options before or after a command select the same behavior
+#   - Documented command-specific flags (config --set, agent-sweep, import)
+#   - Top-level startup code reads no heredoc or here-string
+#   - ru reads no heredoc anywhere, and no here-string outside run_with_input
 #
 set -uo pipefail
 
@@ -526,6 +530,145 @@ test_dir_with_spaces_quoted() {
 }
 
 #==============================================================================
+# Tests: Option Placement and Command-Specific Flags
+#==============================================================================
+
+test_dry_run_before_ai_sync_reaches_ai_sync() {
+    # A leading --dry-run used to set only the global flag, which ai-sync
+    # ignores, so `ru --dry-run ai-sync` ran for real.
+    reset_globals
+    parse_args --dry-run ai-sync
+
+    assert_equals "ai-sync" "$COMMAND" "Command is found after a leading option"
+    assert_contains "${ARGS[*]}" "--dry-run" "Leading --dry-run reaches ai-sync's own options"
+}
+
+test_option_placement_is_equivalent() {
+    local cmd before after
+    for cmd in ai-sync dep-update agent-sweep review; do
+        reset_globals
+        parse_args --dry-run "$cmd"
+        before="$COMMAND|${ARGS[*]}|$DRY_RUN"
+        reset_globals
+        parse_args "$cmd" --dry-run
+        after="$COMMAND|${ARGS[*]}|$DRY_RUN"
+        assert_equals "$after" "$before" "--dry-run before or after $cmd parses the same"
+    done
+}
+
+test_option_value_is_not_the_command() {
+    reset_globals
+    parse_args --dir status sync
+
+    assert_equals "sync" "$COMMAND" "A --dir value that names a command is not the command"
+}
+
+test_second_command_word_is_an_argument() {
+    reset_globals
+    parse_args add status
+
+    assert_equals "add" "$COMMAND" "The first command word is the command"
+    assert_contains "${ARGS[*]}" "status" "A later command word is passed on as an argument"
+}
+
+test_config_set_space_form() {
+    reset_globals
+    parse_args config --set LAYOUT=owner-repo
+
+    assert_contains "${ARGS[*]}" "--set=LAYOUT=owner-repo" "--set KEY=VALUE reaches config as --set=KEY=VALUE"
+}
+
+test_config_set_requires_key_value() {
+    local rc=0
+    (reset_globals; parse_args config --set LAYOUT) >/dev/null 2>&1 || rc=$?
+
+    assert_equals "4" "$rc" "--set without KEY=VALUE exits 4"
+}
+
+test_agent_sweep_flags_reach_agent_sweep() {
+    reset_globals
+    parse_args agent-sweep --debug -d --show-denylist -v -j4 -j 3
+
+    local flag
+    for flag in --debug -d --show-denylist -v -j4 -j3; do
+        assert_contains " ${ARGS[*]} " " $flag " "agent-sweep receives $flag"
+    done
+    assert_equals "1" "$PARALLEL" "agent-sweep -j leaves the global PARALLEL alone"
+}
+
+test_import_github_flags_reach_import() {
+    reset_globals
+    parse_args import --stars --org=acme --user=someone --limit=5
+
+    local flag
+    for flag in --stars --org=acme --user=someone --limit=5; do
+        assert_contains " ${ARGS[*]} " " $flag " "import receives $flag"
+    done
+}
+
+test_readme_examples_parse() {
+    # Every `ru ...` line in a README shell block must get past parse_args:
+    # documented forms such as `ru config --set PARALLEL=4` and
+    # `ru agent-sweep --show-denylist` were once rejected as unknown options.
+    # Lines that use pipes, substitutions, redirections or placeholders are
+    # skipped. Command-level option parsers are not exercised here.
+    if ! command -v python3 >/dev/null 2>&1; then
+        skip_test "README example extraction needs python3"
+        return 0
+    fi
+    local extractor='
+import re, shlex, sys
+fence = shell = False
+for n, raw in enumerate(open(sys.argv[1], encoding="utf-8").read().split("\n"), 1):
+    s = raw.strip()
+    if s.startswith("```"):
+        if fence:
+            fence = shell = False
+        else:
+            fence, shell = True, s[3:].strip() in ("", "bash", "sh", "shell", "console")
+        continue
+    if not (fence and shell):
+        continue
+    line = s[2:] if s.startswith("$ ") else s
+    if not line.startswith("ru "):
+        continue
+    if any(t in line for t in ("|", "$(", "`", "&&", ";", " > ", " < ", ">>")) or re.search(r"<[A-Za-z_-]+>|\.\.\.|\[[A-Z]", line):
+        continue
+    lexer = shlex.shlex(line, posix=True)
+    lexer.whitespace_split = True
+    lexer.commenters = "#"
+    try:
+        args = list(lexer)[1:]
+    except ValueError:
+        continue
+    sys.stdout.write(str(n) + "\x1f" + "\x1f".join(args) + "\x00")
+'
+    local record lineno rc examples=0 rejected=""
+    local -a fields args
+    while IFS= read -r -d '' record; do
+        IFS=$'\x1f' read -r -a fields <<< "$record"
+        lineno="${fields[0]}"
+        args=("${fields[@]:1}")
+        examples=$((examples + 1))
+        rc=0
+        (reset_globals; parse_args "${args[@]}") >/dev/null 2>&1 || rc=$?
+        [[ "$rc" -eq 4 ]] && rejected+=" README:$lineno(ru ${args[*]})"
+    done < <(python3 -c "$extractor" "$PROJECT_DIR/README.md")
+
+    assert_true "[[ $examples -ge 50 ]]" "README examples were found ($examples)"
+    assert_equals "" "$rejected" "Every README example is accepted by parse_args"
+}
+
+test_command_specific_flags_rejected_elsewhere() {
+    local flag rc
+    for flag in --debug -d --show-denylist --stars --org=acme --set; do
+        rc=0
+        (reset_globals; parse_args sync "$flag" KEY=VALUE) >/dev/null 2>&1 || rc=$?
+        assert_equals "4" "$rc" "sync rejects $flag"
+    done
+}
+
+#==============================================================================
 # Tests: Unknown Options
 #==============================================================================
 
@@ -537,6 +680,132 @@ test_unknown_option_recognized() {
 
     assert_contains "$func_body" "Unknown option" "parse_args handles unknown options"
     assert_contains "$func_body" "exit 4" "parse_args exits with code 4 for unknown options"
+}
+
+#==============================================================================
+# Tests: Heredocs and Here-Strings
+#==============================================================================
+
+# Bash writes a small heredoc or here-string whole into a pipe before reading
+# it back, and macOS shrinks new pipes to 512 bytes when kernel pipe memory
+# runs short, so a longer one blocks forever. At top level that hangs every ru
+# command; inside a function it hangs that command. ru therefore uses printf
+# and run_with_input, whose own here-string only carries input that fits.
+
+# Print "LINE: text" for each top-level heredoc or here-string read from
+# stdin (or for every one, given "all"), then "depth=N" (0 when function
+# tracking stayed balanced). Only code counts: quoted text and comments are
+# blanked, while a $(...) inside double quotes is code again. Quote state
+# carries across lines, so a brace or "<<" inside a multi-line literal cannot
+# end a function early or look like a heredoc. Heredoc bodies are skipped for
+# the same reason.
+top_level_heredocs() {
+    awk -v q="'" -v all="${1:-}" '
+        BEGIN { start = "<<-?[[:space:]]*[\"" q "]?[A-Za-z_][A-Za-z0-9_]*" }
+        heredoc != "" {
+            line = $0
+            if (strip_tabs) sub(/^\t+/, "", line)
+            if (line == heredoc) heredoc = ""
+            next
+        }
+        {
+            # stack of open contexts: s = single quotes, d = double quotes,
+            # p = parentheses (code); code = this line with non-code blanked
+            plain = (stack == "")
+            code = ""
+            n = length($0)
+            for (i = 1; i <= n; i++) {
+                c = substr($0, i, 1)
+                top = substr(stack, length(stack), 1)
+                if (top == "s") {
+                    if (c == q) stack = substr(stack, 1, length(stack) - 1)
+                    continue
+                }
+                if (top == "d") {
+                    if (c == "\\") i++
+                    else if (c == "\"") stack = substr(stack, 1, length(stack) - 1)
+                    else if (c == "$" && substr($0, i + 1, 1) == "(") { stack = stack "p"; code = code " "; i++ }
+                    continue
+                }
+                if (c == "\\") { code = code c substr($0, i + 1, 1); i++; continue }
+                if (c == q) { stack = stack "s"; code = code " "; continue }
+                if (c == "\"") { stack = stack "d"; code = code " "; continue }
+                if (c == "(") stack = stack "p"
+                else if (c == ")" && top == "p") stack = substr(stack, 1, length(stack) - 1)
+                else if (c == "#" && (i == 1 || substr($0, i - 1, 1) ~ /[[:space:]]/)) break
+                code = code c
+            }
+        }
+        plain && code ~ /^[A-Za-z_][A-Za-z0-9_]*\(\)[[:space:]]*\{/ && code !~ /;[[:space:]]*\}[[:space:]]*$/ { depth++ }
+        {
+            if ((depth == 0 || all != "") && code ~ /<</) print NR ": " $0
+            if (code ~ /<</ && code !~ /<<</ && match($0, start)) {
+                tok = substr($0, RSTART, RLENGTH)
+                strip_tabs = (tok ~ /^<<-/)
+                sub("^<<-?[[:space:]]*[\"" q "]?", "", tok)
+                heredoc = tok
+            }
+        }
+        plain && code ~ /^}[[:space:]]*([<>|&;].*)?$/ { if (depth > 0) depth--; else print "stray-brace " NR }
+        END { print "depth=" depth }
+    '
+}
+
+test_top_level_heredoc_scan_finds_only_top_level() {
+    # Function bodies (including a heredoc whose body ends in a brace, a
+    # one-line function, and a multi-line literal ending in }') are ignored;
+    # the top-level heredoc and here-string are reported.
+    local report
+    report=$(printf '%s\n' \
+        'one_liner() { true; }' \
+        'with_heredoc() {' \
+        "    cat <<'EOF'" \
+        '{' \
+        '}' \
+        'EOF' \
+        "    local json='{" \
+        "}'" \
+        '}' \
+        "read -r -d '' TOP << 'EOF_TOP'" \
+        'body' \
+        'EOF_TOP' \
+        'grep x <<< "$value"' \
+        'echo done' | top_level_heredocs)
+
+    assert_equals "10: read -r -d '' TOP << 'EOF_TOP'
+13: grep x <<< \"\$value\"
+depth=0" "$report" "scan reports only the top-level heredoc and here-string"
+}
+
+test_heredoc_scan_all_mode_finds_function_bodies() {
+    local report
+    report=$(printf '%s\n' \
+        'f() {' \
+        "    cat <<'EOF'" \
+        '}' \
+        'EOF' \
+        '    jq . <<< "$json"' \
+        '}' | top_level_heredocs all)
+
+    assert_equals "2:     cat <<'EOF'
+5:     jq . <<< \"\$json\"
+depth=0" "$report" "scan in all mode reports heredocs and here-strings inside functions"
+}
+
+test_startup_runs_no_heredoc() {
+    local report
+    report=$(top_level_heredocs < "$RU_SCRIPT")
+
+    assert_equals "depth=0" "$report" "ru top-level code reads no heredoc or here-string"
+}
+
+test_ru_reads_no_heredoc_or_long_herestring() {
+    # The one here-string left is run_with_input's own, which only carries
+    # input that fits in a 512-byte pipe.
+    local report
+    report=$(top_level_heredocs all < "$RU_SCRIPT" | grep -v -F '"$@" <<< "$_ru_input"')
+
+    assert_equals "depth=0" "$report" "ru reads no heredoc, and no here-string outside run_with_input"
 }
 
 #==============================================================================
@@ -611,8 +880,26 @@ run_test test_only_positional
 run_test test_flags_order_independence
 run_test test_dir_with_spaces_quoted
 
+# Option placement and command-specific flags
+run_test test_dry_run_before_ai_sync_reaches_ai_sync
+run_test test_option_placement_is_equivalent
+run_test test_option_value_is_not_the_command
+run_test test_second_command_word_is_an_argument
+run_test test_config_set_space_form
+run_test test_config_set_requires_key_value
+run_test test_agent_sweep_flags_reach_agent_sweep
+run_test test_import_github_flags_reach_import
+run_test test_command_specific_flags_rejected_elsewhere
+run_test test_readme_examples_parse
+
 # Unknown options
 run_test test_unknown_option_recognized
+
+# Heredocs and here-strings
+run_test test_top_level_heredoc_scan_finds_only_top_level
+run_test test_heredoc_scan_all_mode_finds_function_bodies
+run_test test_startup_runs_no_heredoc
+run_test test_ru_reads_no_heredoc_or_long_herestring
 
 print_results
 exit "$(get_exit_code)"

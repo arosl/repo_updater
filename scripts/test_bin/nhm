@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 # Mock nhm for tests (fork, arosl; see FORK.md). nhm is ntm's herdr
-# counterpart; its robot flags answer with ntm's types. The shapes here are
-# the ones nhm v0.1.2 printed against its own stub herdr, cut to the fields
-# ru reads. Behavior is controlled by NTM_MOCK_SCENARIO, as for the ntm and
-# tmux mocks; the pane text comes from the tmux mock beside this file.
-# NHM_MOCK_KILL=1 answers `kill` as nhm does in a repo with no .beads: it
-# closes the session only with -f, --force or --yes, and --no-beads
-# (acfs-9hkh.91). Without it, `kill` is an unknown command, as in nhm 0.1.2.
+# counterpart: nhm 0.1.20 takes ntm's call forms and answers with ntm's
+# types. A call form that nhm shares with ntm (spawn, --robot-wait,
+# --robot-send --msg, kill -f) goes to the ntm mock beside this file, so
+# its scenarios and NTM_MOCK_DELAY_STAGE apply unchanged; spawn's
+# --project D takes the place of NTM_PROJECTS_BASE. nhm's own forms
+# (--robot-status's array, --robot-spawn, --robot-ack, --robot-send
+# --msg-file, --robot-activity's agents, --robot-tail's panes, health,
+# interrupt) answer here, cut to the fields ru reads; the pane text comes
+# from the tmux mock beside this file. Behavior is controlled by
+# NTM_MOCK_SCENARIO, as for the ntm and tmux mocks.
 
 set -uo pipefail
 
@@ -62,11 +65,8 @@ handle_spawn() {
 handle_send() {
     local session="$1"; shift
     local msg="" file
-    if file=$(flag_value --msg-file "$@"); then
-        if [[ "$file" == "-" ]]; then msg=$(cat); else msg=$(cat -- "$file"); fi
-    else
-        msg=$(flag_value --msg "$@") || msg=""
-    fi
+    file=$(flag_value --msg-file "$@") || file=""
+    if [[ "$file" == "-" ]]; then msg=$(cat); else msg=$(cat -- "$file"); fi
     [[ -n "$msg" ]] || robot_fail INVALID_FLAG "give --msg or --msg-file"
     printf '%s' "$msg" > "$prompt_file"
     if [[ "$scenario" == "agent_error" ]]; then
@@ -118,17 +118,23 @@ handle_activity() {
 }
 
 handle_tail() {
-    local session="$1"
-    "$here/tmux" capture-pane -t "${session}:0.1" -p | jq -Rn --arg s "$session" '{success: true,
+    local session="$1"; shift
+    # The ntm mock takes the call too: its NTM_MOCK_DELAY_STAGE=tail applies.
+    "$here/ntm" --robot-tail="$session" "$@" >/dev/null 2>&1 || true
+    "$here/tmux" capture-pane -t "${session}:0.1" -p 2>/dev/null | jq -Rn --arg s "$session" '{success: true,
         version: "1.0.0", output_format: "json", session: $s,
         panes: {"0.1": {type: "claude", state: "idle", lines: [inputs], truncated: false}}}'
 }
 
+# A session killed through the ntm mock is gone, as nhm lists it.
 handle_status() {
-    jq -n --arg s "$(session_from_state)" '{success: true, version: "1.0.0", output_format: "json",
+    local session
+    session=$(session_from_state)
+    if [[ -f "$state_file.stopped" && "$(cat "$state_file.stopped")" == "$session" ]]; then session=""; fi
+    jq -n --arg s "$session" '{success: true, version: "1.0.0", output_format: "json",
         schema_id: "ntm:robot:status:v1", schema_version: "ntm.robot.status.v2",
-        sessions: [{name: $s, attached: true, agent_count: 1, health: {status: "healthy"}}],
-        summary: {total_sessions: 1, total_agents: 1}}'
+        sessions: (if $s == "" then [] else [{name: $s, attached: true, agent_count: 1, health: {status: "healthy"}}] end),
+        summary: {total_sessions: (if $s == "" then 0 else 1 end), total_agents: (if $s == "" then 0 else 1 end)}}'
 }
 
 handle_health() {
@@ -143,13 +149,32 @@ handle_health() {
 cmd="${1:-}"
 [[ $# -gt 0 ]] && shift
 case "$cmd" in
-    --version|version) echo "nhm 0.1.2 (mock)" ;;
+    --version|version) echo "nhm 0.1.20 (mock)" ;;
     --robot-status) handle_status ;;
     --robot-spawn=*) handle_spawn "${cmd#--robot-spawn=}" "$@" ;;
-    --robot-send=*) handle_send "${cmd#--robot-send=}" "$@" ;;
+    --robot-send=*)
+        if flag_value --msg-file "$@" >/dev/null; then
+            handle_send "${cmd#--robot-send=}" "$@"
+        else
+            exec "$here/ntm" "$cmd" "$@"
+        fi
+        ;;
     --robot-ack=*) handle_ack "${cmd#--robot-ack=}" ;;
     --robot-activity=*) handle_activity "${cmd#--robot-activity=}" ;;
-    --robot-tail=*) handle_tail "${cmd#--robot-tail=}" ;;
+    --robot-tail=*) handle_tail "${cmd#--robot-tail=}" "$@" ;;
+    --robot-wait=*) exec "$here/ntm" "$cmd" "$@" ;;
+    spawn)
+        # nhm spawn takes the project directory as --project D, where ntm
+        # finds it under NTM_PROJECTS_BASE.
+        args=()
+        for arg in "$@"; do
+            case "$arg" in
+                --project=*) project="${arg#--project=}"; export NTM_PROJECTS_BASE="${project%/*}" ;;
+                *) args+=("$arg") ;;
+            esac
+        done
+        exec "$here/ntm" spawn "${args[@]}"
+        ;;
     send)
         # The native verb: nhm send <session> [selector] --file F
         session="${1:-}"; shift || true
@@ -164,26 +189,11 @@ case "$cmd" in
             result: {operation_id: "op-mock-int", targets: [{slot: "0.1", status: "submitted"}]}, warnings: [], error: null}'
         ;;
     kill)
-        if [[ "${NHM_MOCK_KILL:-}" != "1" ]]; then
-            echo 'nhm: unknown command "kill"' >&2
-            exit 2
-        fi
-        yes="" no_beads=""
+        # nhm 0.1.20's kill takes ntm's -f and --force; it has no --no-beads.
         for arg in "$@"; do
-            case "$arg" in
-                -f|--force|--yes) yes=1 ;;
-                --no-beads) no_beads=1 ;;
-            esac
+            [[ "$arg" != --no-beads ]] || { echo "Error: unknown flag: --no-beads" >&2; exit 1; }
         done
-        if [[ -z "$no_beads" ]]; then
-            echo "nhm: kill refused: br cannot be read: no bead database" >&2
-            exit 2
-        fi
-        if [[ -z "$yes" ]]; then
-            echo "nhm: kill refused: kill closes the workspace and retires its agents: give --yes" >&2
-            exit 2
-        fi
-        rm -f -- "$state_file"
+        exec "$here/ntm" kill "$@"
         ;;
     --robot-*=*|--robot-*)
         robot_fail NOT_IMPLEMENTED "${cmd%%=*} is not in this nhm" 2

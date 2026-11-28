@@ -134,6 +134,13 @@ fi
 
 # Handle repo clone: gh repo clone owner/repo [destination] [-- git-args]
 if [[ "\$cmd" == "repo" && "\$sub" == "clone" ]]; then
+    # Only the deadline matrix enables this controlled delay. The actual clone
+    # and resulting repository still use native Git and the real local remote.
+    if [[ -n "\${RU_TEST_CLONE_DELAY_LOG:-}" ]]; then
+        printf 'entered clone delay\\n' >> "\$RU_TEST_CLONE_DELAY_LOG"
+        sleep "\${RU_TEST_CLONE_DELAY_SECONDS:-0}" || exit \$?
+        printf 'completed clone delay\\n' >> "\$RU_TEST_CLONE_DELAY_LOG"
+    fi
     repo_spec="\${3:-}"
 
     # Find destination (either arg 4 or derive from repo name)
@@ -269,7 +276,7 @@ test_fresh_sync_to_empty_directory() {
 
     # Verify projects dir is empty
     local project_count
-    project_count=$(find "$E2E_TEMP_DIR/projects" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | wc -l)
+    project_count=$(find "$E2E_TEMP_DIR/projects" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | wc -l | tr -d ' ')
     assert_equals "0" "$project_count" "Projects dir starts empty"
 
     # Run sync
@@ -320,13 +327,9 @@ test_incremental_sync_with_existing() {
     bare_commits=$(git -C "${REMOTE_REGISTRY[testowner/inc-repo]}" rev-list --count HEAD 2>/dev/null)
     assert_equals "3" "$bare_commits" "Remote has 3 commits after add"
 
-    # Second sync - test that we can manually pull
-    # Note: ru sync detects "remote mismatch" because git remote get-url returns
-    # the insteadOf-rewritten URL. This is a mock limitation, not a ru bug.
-    # We verify the git operations work directly.
-    local pull_result=0
-    git -C "$E2E_TEMP_DIR/projects/inc-repo" pull --ff-only 2>/dev/null || pull_result=$?
-    assert_equals "0" "$pull_result" "Manual git pull succeeds"
+    # Exercise the actual CLI with a configured Git transport rewrite.
+    run_ru_sync
+    assert_equals "0" "$RU_EXIT_CODE" "Incremental CLI sync succeeds with insteadOf transport"
 
     local final_commits
     final_commits=$(git -C "$E2E_TEMP_DIR/projects/inc-repo" rev-list --count HEAD 2>/dev/null)
@@ -545,8 +548,7 @@ test_sync_clone_with_branch() {
 
     # Configure ru with branch specification
     "$RU_SCRIPT" init >/dev/null 2>&1
-    # Add repo with branch spec (owner/repo@branch format if supported, or we test manual checkout)
-    "$RU_SCRIPT" add testowner/branch-repo >/dev/null 2>&1
+    "$RU_SCRIPT" add testowner/branch-repo@feature-branch >/dev/null 2>&1
     sync_test_finalize_mock
 
     # First sync to clone
@@ -555,16 +557,132 @@ test_sync_clone_with_branch() {
     assert_equals "0" "$RU_EXIT_CODE" "Clone succeeds"
     assert_true "test -d '$E2E_TEMP_DIR/projects/branch-repo'" "Repo cloned"
 
-    # Verify the repo can checkout the feature branch
-    local checkout_result=0
-    git -C "$E2E_TEMP_DIR/projects/branch-repo" fetch -q origin feature-branch 2>/dev/null
-    git -C "$E2E_TEMP_DIR/projects/branch-repo" checkout -q feature-branch 2>/dev/null || checkout_result=$?
-
-    assert_equals "0" "$checkout_result" "Can checkout feature branch"
+    assert_equals feature-branch "$(git -C "$E2E_TEMP_DIR/projects/branch-repo" symbolic-ref --short HEAD)" "CLI actually checks out the requested branch"
     assert_true "test -f '$E2E_TEMP_DIR/projects/branch-repo/feature.txt'" "Feature branch file exists"
 
     e2e_cleanup
     log_test_pass "$test_name"
+}
+
+test_sync_missing_ref_preserves_clone_and_checkpoint() {
+    sync_test_setup
+    create_test_remote pins missing-ref 1
+    "$RU_SCRIPT" init >/dev/null 2>&1
+    "$RU_SCRIPT" add pins/missing-ref@does-not-exist >/dev/null 2>&1
+    sync_test_finalize_mock
+    run_ru_sync --json
+    assert_equals 1 "$RU_EXIT_CODE" "Missing requested ref makes sync fail"
+    assert_equals 1 "$(jq -r '.data.summary.failed' <<< "$RU_STDOUT")" "Missing pin is counted as failed"
+    assert_equals failed "$(jq -r '.data.repos[0].status' <<< "$RU_STDOUT")" "Incomplete clone is never successful"
+    assert_true "git -C '$E2E_TEMP_DIR/projects/missing-ref' rev-parse HEAD >/dev/null" "Incomplete clone is preserved"
+    assert_file_exists "$XDG_STATE_HOME/ru/sync_state.json" "Incomplete sync retains recovery state"
+    assert_contains "$(cat "$XDG_STATE_HOME/ru/sync_state.json")" missing-ref "Failed repository remains in checkpoint"
+    run_ru_sync --resume --json
+    assert_equals 2 "$RU_EXIT_CODE" "Resume reports the unresolved branch conflict"
+    assert_file_exists "$XDG_STATE_HOME/ru/sync_state.json" "Refused resume retains recovery state"
+    e2e_preserve_on_failure
+    e2e_cleanup
+}
+
+test_sync_missing_pin_named_like_tracked_file() {
+    sync_test_setup
+    create_test_remote pins path-pin 1
+    local expected_head
+    expected_head=$(git -C "${REMOTE_REGISTRY[pins/path-pin]}" rev-parse HEAD)
+    "$RU_SCRIPT" init >/dev/null 2>&1
+    "$RU_SCRIPT" add pins/path-pin@file1.txt >/dev/null 2>&1
+    sync_test_finalize_mock
+    run_ru_sync --json
+    assert_equals 1 "$RU_EXIT_CODE" "A tracked filename cannot satisfy a missing clone pin"
+    assert_equals 1 "$(jq -r '.data.summary.failed' <<< "$RU_STDOUT")" "Wrong pin is counted as a clone failure"
+    assert_equals failed "$(jq -r '.data.repos[0].status' <<< "$RU_STDOUT")" "Missing pin never reports a successful clone"
+    assert_equals "$expected_head" "$(git -C "$E2E_TEMP_DIR/projects/path-pin" rev-parse HEAD)" "Incomplete clone keeps its original HEAD"
+    assert_file_contains "$E2E_TEMP_DIR/projects/path-pin/file1.txt" 'Commit 1 content for path-pin' "Incomplete clone preserves the tracked file"
+    assert_file_exists "$XDG_STATE_HOME/ru/sync_state.json" "Missing path-like pin preserves the recovery checkpoint"
+    e2e_preserve_on_failure
+    e2e_cleanup
+}
+
+test_sync_pinned_tag_is_stable() {
+    sync_test_setup
+    create_test_remote pins tag-repo 2
+    local remote="${REMOTE_REGISTRY[pins/tag-repo]}" tag_sha
+    tag_sha=$(git -C "$remote" rev-parse HEAD^)
+    git -C "$remote" tag pinned-version "$tag_sha"
+    "$RU_SCRIPT" init >/dev/null 2>&1
+    "$RU_SCRIPT" add pins/tag-repo@pinned-version >/dev/null 2>&1
+    sync_test_finalize_mock
+    run_ru_sync
+    assert_equals 0 "$RU_EXIT_CODE" "Valid pinned tag clones successfully"
+    assert_equals "$tag_sha" "$(git -C "$E2E_TEMP_DIR/projects/tag-repo" rev-parse HEAD)" "Tag pin selects the exact commit"
+    run_ru_sync
+    assert_equals 0 "$RU_EXIT_CODE" "Repeated tag sync succeeds without pulling detached HEAD"
+    assert_equals "$tag_sha" "$(git -C "$E2E_TEMP_DIR/projects/tag-repo" rev-parse HEAD)" "Tag pin remains stable"
+    e2e_preserve_on_failure
+    e2e_cleanup
+}
+
+test_sync_can_change_a_detached_pin() {
+    local parallel remote old_sha new_sha branch config clone preserved
+    for parallel in 1 2; do
+        sync_test_setup
+        create_test_remote pins changing-tag 2
+        remote="${REMOTE_REGISTRY[pins/changing-tag]}"
+        old_sha=$(git -C "$remote" rev-parse HEAD^)
+        new_sha=$(git -C "$remote" rev-parse HEAD)
+        branch=$(git -C "$remote" symbolic-ref --short HEAD)
+        git -C "$remote" tag old-pin "$old_sha"
+        git -C "$remote" tag next-pin "$new_sha"
+        "$RU_SCRIPT" init >/dev/null 2>&1
+        "$RU_SCRIPT" add pins/changing-tag@old-pin >/dev/null 2>&1
+        sync_test_finalize_mock
+        clone="$E2E_TEMP_DIR/projects/changing-tag"
+        config="$XDG_CONFIG_HOME/ru/repos.d/public.txt"
+        run_ru_sync "--parallel=$parallel" --json
+        assert_equals 0 "$RU_EXIT_CODE" "Initial tag pin works with parallel=$parallel"
+        assert_equals "$old_sha" "$(git -C "$clone" rev-parse HEAD)" "Initial exact commit is selected"
+
+        printf '%s\n' pins/changing-tag@next-pin > "$config"
+        run_ru_sync "--parallel=$parallel" --json
+        assert_equals 0 "$RU_EXIT_CODE" "A valid tag upgrade is not a no-upstream conflict"
+        assert_equals "$new_sha" "$(git -C "$clone" rev-parse HEAD)" "Updated pin selects the exact new commit"
+        assert_equals 1 "$(jq -r '.data.summary.updated' <<< "$RU_STDOUT")" "Tag transition is counted as updated"
+
+        printf '%s\n' "pins/changing-tag@$branch" > "$config"
+        run_ru_sync "--parallel=$parallel" --json
+        assert_equals 0 "$RU_EXIT_CODE" "A detached tag can change to a valid branch"
+        assert_equals "refs/heads/$branch" "$(git -C "$clone" symbolic-ref HEAD)" "Requested branch becomes attached"
+        assert_equals "origin/$branch" "$(git -C "$clone" rev-parse --abbrev-ref '@{u}')" "Requested branch retains its genuine origin upstream"
+
+        printf '%s\n' pins/changing-tag@old-pin > "$config"
+        run_ru_sync "--parallel=$parallel" --json
+        assert_equals 0 "$RU_EXIT_CODE" "Branch can return to a valid fixed tag"
+        assert_equals "$old_sha" "$(git -C "$clone" rev-parse HEAD)" "Return to the fixed tag selects the exact original commit"
+        preserved=$(cat "$clone/file1.txt")
+        printf '%s\n' pins/changing-tag@file1.txt > "$config"
+        run_ru_sync "--parallel=$parallel" --json
+        # An existing clone whose pin cannot be checked out is a branch
+        # conflict (exit 2), as test_sync_missing_ref_preserves_clone_and_checkpoint
+        # establishes; a fresh clone with a missing pin is a failure (exit 1).
+        assert_equals 2 "$RU_EXIT_CODE" "A missing path-like ref is refused after a real tag install"
+        assert_equals branch_error "$(jq -r '.data.repos[0].status' <<< "$RU_STDOUT")" "The refusal is the missing-ref branch error"
+        assert_equals "$old_sha" "$(git -C "$clone" rev-parse HEAD)" "Missing ref preserves exact installed tag"
+        assert_equals "$preserved" "$(cat "$clone/file1.txt")" "Missing ref preserves tracked bytes"
+
+        git -C "$clone" checkout -q -b local-work
+        printf '%s\n' pins/changing-tag@next-pin > "$config"
+        run_ru_sync "--parallel=$parallel" --json
+        assert_equals 2 "$RU_EXIT_CODE" "A user's attached no-upstream branch is still a conflict"
+        assert_equals refs/heads/local-work "$(git -C "$clone" symbolic-ref HEAD)" "A different configured pin does not switch the user's local branch"
+        printf 'retain local work\n' >> "$clone/file1.txt"
+        preserved=$(cat "$clone/file1.txt")
+        run_ru_sync "--parallel=$parallel" --autostash --json
+        assert_equals 2 "$RU_EXIT_CODE" "Autostash does not bypass attached no-upstream protection"
+        assert_equals refs/heads/local-work "$(git -C "$clone" symbolic-ref HEAD)" "Autostash preserves the user's selected branch"
+        assert_equals "$preserved" "$(cat "$clone/file1.txt")" "Autostash refusal preserves dirty bytes"
+        e2e_preserve_on_failure
+        e2e_cleanup
+    done
 }
 
 #==============================================================================
@@ -716,8 +834,95 @@ test_sync_clone_parallel() {
     assert_true "test -d '$E2E_TEMP_DIR/projects/repo-c'" "Repo C cloned"
     assert_true "test -d '$E2E_TEMP_DIR/projects/repo-d'" "Repo D cloned"
 
+    local repo clone_count
+    for repo in repo-a repo-b repo-c repo-d; do
+        clone_count=$(awk -v spec="parallel/$repo" '$2 == "gh" && $3 == "repo" && $4 == "clone" && $5 == spec { n++ } END { print n+0 }' "$E2E_LOG_DIR/gh_calls.log")
+        assert_equals 1 "$clone_count" "Each configured repo is dispatched exactly once: $repo"
+    done
+
+    if [[ "$RU_EXIT_CODE" -ne 0 ]]; then
+        printf 'Parallel sync stdout:\n%s\nParallel sync stderr:\n%s\n' "$RU_STDOUT" "$RU_STDERR"
+        e2e_preserve_on_failure
+    fi
     e2e_cleanup
     log_test_pass "$test_name"
+}
+
+test_documented_timeout_settings_bound_actual_clone() {
+    local scenario expected_head
+    for scenario in control file ru-env git-env cli cli-overrides; do
+        sync_test_setup
+        create_test_remote timeout requested 1
+        configure_ru_repos timeout/requested
+        sync_test_finalize_mock
+        expected_head=$(git -C "${REMOTE_REGISTRY[timeout/requested]}" rev-parse HEAD) || return 1
+        export RU_TEST_CLONE_DELAY_LOG="$E2E_TEMP_DIR/actual-clone-delay.log" RU_TEST_CLONE_DELAY_SECONDS=3
+        local -a timeout_args=(--json)
+        local ru_timeout="" git_timeout="" timeout_file=10
+        case "$scenario" in
+            file) timeout_file=1 ;;
+            ru-env) ru_timeout=1 ;;
+            git-env) git_timeout=1 ;;
+            cli) timeout_args+=(--timeout=1) ;;
+            cli-overrides) timeout_file=1; ru_timeout=1; git_timeout=1; timeout_args+=(--timeout 10) ;;
+        esac
+        printf 'TIMEOUT=%s\n' "$timeout_file" >> "$RU_CONFIG_DIR/config"
+        RU_TIMEOUT="$ru_timeout" GIT_TIMEOUT="$git_timeout" run_ru_sync "${timeout_args[@]}"
+        assert_file_contains "$RU_TEST_CLONE_DELAY_LOG" 'entered clone delay' "$scenario reaches the actual controlled delay before native cloning"
+        assert_success "$scenario keeps exactly one structured CLI result" jq -es 'length == 1' <<< "$RU_STDOUT"
+        assert_equals "$RU_EXIT_CODE" "$(jq -r '._meta.exit_code' <<< "$RU_STDOUT")" "$scenario retains the actual CLI exit in metadata"
+        if [[ "$scenario" == control || "$scenario" == cli-overrides ]]; then
+            assert_equals 0 "$RU_EXIT_CODE" "$scenario permits actual local cloning within its resolved budget"
+            assert_file_contains "$RU_TEST_CLONE_DELAY_LOG" 'completed clone delay' "$scenario actually finishes the same delay"
+            assert_equals "$expected_head" "$(git -C "$RU_PROJECTS_DIR/requested" rev-parse HEAD)" "$scenario clones the real remote HEAD"
+        else
+            assert_equals 1 "$RU_EXIT_CODE" "$scenario fails when the real command exceeds its one-second deadline"
+            assert_not_contains "$(cat "$RU_TEST_CLONE_DELAY_LOG")" 'completed clone delay' "$scenario terminates the delayed command before native cloning"
+            assert_contains "$RU_STDERR" 'Timeout' "$scenario retains the actual timeout diagnostic"
+            assert_equals 1 "$(jq -r '.data.summary.failed' <<< "$RU_STDOUT")" "$scenario reports the actual failed clone"
+            assert_file_exists "$XDG_STATE_HOME/ru/sync_state.json" "$scenario retains the incomplete sync checkpoint"
+            assert_contains "$(cat "$XDG_STATE_HOME/ru/sync_state.json")" requested "$scenario keeps the failed repository pending for resume"
+        fi
+        unset RU_TEST_CLONE_DELAY_LOG RU_TEST_CLONE_DELAY_SECONDS
+        e2e_preserve_on_failure
+        e2e_cleanup
+    done
+}
+
+test_sync_detached_pin_dirty_autostash() {
+    sync_test_setup
+    create_test_remote pins autostash-tag 2
+    local remote="${REMOTE_REGISTRY[pins/autostash-tag]}" old_sha new_sha clone config
+    old_sha=$(git -C "$remote" rev-parse HEAD^)
+    new_sha=$(git -C "$remote" rev-parse HEAD)
+    git -C "$remote" tag tag-v1 "$old_sha"
+    git -C "$remote" tag tag-v2 "$new_sha"
+    "$RU_SCRIPT" init >/dev/null 2>&1
+    "$RU_SCRIPT" add pins/autostash-tag@tag-v1 >/dev/null 2>&1
+    sync_test_finalize_mock
+    clone="$E2E_TEMP_DIR/projects/autostash-tag"
+    config="$XDG_CONFIG_HOME/ru/repos.d/public.txt"
+
+    run_ru_sync --json
+    assert_equals 0 "$RU_EXIT_CODE" "Initial detached tag clone succeeds"
+    assert_equals "$old_sha" "$(git -C "$clone" rev-parse HEAD)" "Initial detached tag selects tag-v1"
+
+    # Modify a tracked file (file1.txt is untouched by commit 2, which adds file2.txt)
+    printf 'dirty user bytes\n' >> "$clone/file1.txt"
+    printf '%s\n' pins/autostash-tag@tag-v2 > "$config"
+
+    run_ru_sync --json
+    assert_equals 2 "$RU_EXIT_CODE" "Detached dirty repo refuses pin transition without --autostash"
+    assert_equals "$old_sha" "$(git -C "$clone" rev-parse HEAD)" "Refused transition keeps old detached HEAD"
+    assert_file_contains "$clone/file1.txt" "dirty user bytes" "Refused transition preserves dirty tracked bytes"
+
+    run_ru_sync --autostash --json
+    assert_equals 0 "$RU_EXIT_CODE" "Detached dirty repo transitions pin cleanly with --autostash"
+    assert_equals "$new_sha" "$(git -C "$clone" rev-parse HEAD)" "Autostash transition reaches tag-v2"
+    assert_file_contains "$clone/file1.txt" "dirty user bytes" "Autostash transition restores dirty tracked bytes"
+
+    e2e_preserve_on_failure
+    e2e_cleanup
 }
 
 #==============================================================================
@@ -735,10 +940,16 @@ run_test test_sync_json_output
 
 # Clone Driver Tests (bd-mlgr)
 run_test test_sync_clone_with_branch
+run_test test_sync_missing_ref_preserves_clone_and_checkpoint
+run_test test_sync_missing_pin_named_like_tracked_file
+run_test test_sync_pinned_tag_is_stable
+run_test test_sync_can_change_a_detached_pin
+run_test test_sync_detached_pin_dirty_autostash
 run_test test_sync_clone_failure
 run_test test_sync_clone_timeout_handling
 run_test test_sync_clone_dry_run_paths
 run_test test_sync_clone_parallel
+run_test test_documented_timeout_settings_bound_actual_clone
 
 print_results
 exit "$(get_exit_code)"

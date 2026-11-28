@@ -1,5 +1,17 @@
-#!/usr/bin/env -S bash -l
+#!/usr/bin/env bash
 set -euo pipefail
+
+# Exercise this checkout with a populated isolated configuration, independent
+# of the operator's installed ru version or personal repository inventory.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+export PATH="$PROJECT_DIR:$PATH"
+TOON_TEST_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/ru-toon-e2e.XXXXXX")
+export RU_CONFIG_DIR="$TOON_TEST_ROOT/config" RU_STATE_DIR="$TOON_TEST_ROOT/state"
+export RU_CACHE_DIR="$TOON_TEST_ROOT/cache" RU_PROJECTS_DIR="$TOON_TEST_ROOT/projects"
+export RU_CHECK_UPDATES=false RU_LAYOUT=flat
+mkdir -p "$RU_CONFIG_DIR/repos.d" "$RU_STATE_DIR" "$RU_CACHE_DIR" "$RU_PROJECTS_DIR"
+printf '%s\n' 'fixture-owner/first-repo' 'fixture-owner/second-repo' > "$RU_CONFIG_DIR/repos.d/public.txt"
 
 # RU TOON E2E Test Script
 # Tests TOON format support across ru commands
@@ -26,10 +38,9 @@ log ""
 # Phase 1: Prerequisites
 log "--- Phase 1: Prerequisites ---"
 
-for cmd in ru tru jq; do
+for cmd in ru jq; do
     if command -v "$cmd" &>/dev/null; then
         case "$cmd" in
-            tru) version=$("$cmd" --version 2>/dev/null | head -1 || echo "available") ;;
             jq)  version=$("$cmd" --version 2>/dev/null | head -1 || echo "available") ;;
             ru)  version="available" ;;  # ru has no --version flag
             *)   version="available" ;;
@@ -41,6 +52,14 @@ for cmd in ru tru jq; do
         [[ "$cmd" == "ru" ]] && exit 1
     fi
 done
+# The toon_rust CLI: "toon" since v0.2, "tru" before.
+TOON_CLI=$(type -P tru || type -P toon || true)
+if [[ -n "$TOON_CLI" ]]; then
+    log_info "TOON CLI: $("$TOON_CLI" --version 2>/dev/null | head -1)"
+    record_pass "toon_rust CLI available"
+else
+    record_fail "toon_rust CLI (toon or tru) not found"
+fi
 log ""
 
 # Phase 2: Format Flag Tests
@@ -75,15 +94,32 @@ if toon_output=$(ru --format toon list 2>/dev/null); then
         toon_bytes=$(echo -n "$toon_output" | wc -c)
         log_info "  TOON output: $toon_bytes bytes"
     else
-        # Might be JSON fallback
+        # Might be JSON fallback, which is a failure once an encoder is installed
         if echo "$toon_output" | jq . >/dev/null 2>&1; then
-            record_skip "--format toon fell back to JSON"
+            if [[ -n "$TOON_CLI" ]]; then
+                record_fail "--format toon fell back to JSON although $TOON_CLI is installed"
+            else
+                record_skip "--format toon fell back to JSON"
+            fi
         else
             record_fail "--format toon invalid output"
         fi
     fi
 else
     record_skip "ru --format toon list error"
+fi
+
+log_info "Test 2.3: ru --format toon list without a toon.sh helper"
+if [[ -n "$TOON_CLI" ]]; then
+    if helperless=$(TOON_SH_PATH="$TOON_TEST_ROOT/no-helper.sh" ru --format toon list 2>/dev/null) &&
+       helperless_json=$(printf '%s\n' "$helperless" | "$TOON_CLI" --decode 2>/dev/null) &&
+       printf '%s\n' "$helperless_json" | jq -e '.command == "list" and .output_format == "toon" and .data.total == 2' >/dev/null; then
+        record_pass "ru encodes with the installed toon_rust CLI when no toon.sh helper exists"
+    else
+        record_fail "ru did not encode TOON with the installed toon_rust CLI and no toon.sh helper"
+    fi
+else
+    record_skip "TOON without a helper (no toon_rust CLI installed)"
 fi
 log ""
 
@@ -93,16 +129,21 @@ log "--- Phase 3: Round-trip Verification ---"
 if [[ -n "${json_output:-}" && -n "${toon_output:-}" ]]; then
     # Handle both tabular format [N]{...} and key: value format
     if [[ "$toon_output" =~ ^\[([0-9]+)\]\{ ]] || [[ "${toon_output:0:1}" != "{" ]]; then
-        if decoded=$(echo "$toon_output" | tru --decode 2>/dev/null); then
+        if decoded=$(echo "$toon_output" | "$TOON_CLI" --decode 2>/dev/null); then
             # TOON tabular format may have different structure
             # Just verify it decodes to valid JSON
             if echo "$decoded" | jq . >/dev/null 2>&1; then
                 record_pass "Round-trip produces valid JSON"
+                if jq -ne --argjson original "$json_output" --argjson decoded "$decoded" '$original.data == $decoded.data' >/dev/null; then
+                    record_pass "Round-trip preserves actual populated command data"
+                else
+                    record_fail "Round-trip changed actual command data"
+                fi
             else
                 record_fail "Round-trip decode invalid"
             fi
         else
-            record_fail "tru --decode failed"
+            record_fail "${TOON_CLI:-toon} --decode failed"
         fi
     else
         record_skip "Round-trip (TOON fell back to JSON)"
@@ -111,6 +152,16 @@ else
     record_skip "Round-trip (no valid outputs)"
 fi
 log ""
+
+# Compare JSON values rather than number spellings: 2 and 2.0 are equivalent,
+# while a numeric string or an omitted field changes the actual payload.
+if jq -ne '{total:2,repos:[{repo:"fixture",path:"/tmp/fixture"}]} == {total:2.0,repos:[{repo:"fixture",path:"/tmp/fixture"}]}' >/dev/null &&
+   jq -ne '{total:2,repos:[{repo:"fixture",path:"/tmp/fixture"}]} != {total:"2",repos:[{repo:"fixture",path:"/tmp/fixture"}]}' >/dev/null &&
+   jq -ne '{total:2,repos:[{repo:"fixture",path:"/tmp/fixture"}]} != {total:2,repos:[{repo:"fixture"}]}' >/dev/null; then
+    record_pass "Payload comparison accepts equivalent numbers and rejects changed values or missing fields"
+else
+    record_fail "Payload comparison failed its paired equality and inequality controls"
+fi
 
 # Phase 4: Environment Variables
 log "--- Phase 4: Environment Variables ---"
@@ -169,19 +220,43 @@ else
 fi
 log ""
 
-# Phase 6: Multiple Commands
-log "--- Phase 6: Multiple Commands ---"
+# Phase 6: Multiple Commands & Semantic Round-Trip Equivalence
+log "--- Phase 6: Multiple Commands & Round-Trip ---"
 
-# Note: 'status' omitted because it scans all repos and is too slow for CI
 COMMANDS=(
     "list"
+    "status --no-fetch"
+    "config"
+    "prune"
+    "agent-sweep --dry-run"
+    "agent-sweep --show-denylist"
+    "commit-sweep --dry-run"
+    "fork-status --no-fetch"
+    "robot-docs exit-codes"
+    "review --status"
 )
 
 for cmd in "${COMMANDS[@]}"; do
-    if ru --format toon $cmd &>/dev/null; then
-        record_pass "ru --format toon $cmd"
+    # shellcheck disable=SC2086  # intentional word-splitting of static command+flags tuples
+    cmd_json=$(ru --format json $cmd 2>/dev/null)
+    json_rc=$?
+    # shellcheck disable=SC2086
+    cmd_toon=$(ru --format toon $cmd 2>/dev/null)
+    toon_rc=$?
+    if [[ "$json_rc" -ne "$toon_rc" ]]; then
+        record_fail "ru --format toon $cmd exit mismatch (json=$json_rc toon=$toon_rc)"
+        continue
+    fi
+    if [[ -n "$TOON_CLI" ]]; then
+        if decoded=$(printf '%s\n' "$cmd_toon" | "$TOON_CLI" --decode 2>/dev/null) &&
+           jq -ne --argjson j "$cmd_json" --argjson t "$decoded" \
+               '$j.command == $t.command and $j.version == $t.version and $j._meta.exit_code == $t._meta.exit_code and $j.data == $t.data' >/dev/null 2>&1; then
+            record_pass "ru --format toon $cmd round-trips identically to JSON"
+        else
+            record_fail "ru --format toon $cmd failed semantic TOON round-trip"
+        fi
     else
-        record_skip "ru --format toon $cmd"
+        record_skip "ru --format toon $cmd round-trip (no TOON CLI)"
     fi
 done
 log ""

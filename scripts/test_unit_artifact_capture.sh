@@ -246,7 +246,7 @@ test_capture_git_state_contains_timestamp() {
 }
 
 test_capture_git_state_fails_invalid_repo() {
-    ! capture_git_state "/nonexistent" "$TEST_TMP/out.txt" 2>/dev/null
+    ! capture_git_state "$TEST_TMP/not-created" "$TEST_TMP/out.txt" 2>/dev/null
 }
 
 test_capture_git_state_fails_empty_output() {
@@ -345,7 +345,7 @@ test_log_activity_snapshot_appends() {
     local artifact_dir
     artifact_dir=$(setup_repo_artifact_dir "$TEST_REPO")
     local count
-    count=$(wc -l < "${artifact_dir}/activity.ndjson")
+    count=$(wc -l < "${artifact_dir}/activity.ndjson" | tr -d ' ')
 
     [[ "$count" -eq 2 ]] || {
         echo "Expected 2 lines, got $count"

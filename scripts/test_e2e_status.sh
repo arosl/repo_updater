@@ -175,8 +175,9 @@ test_status_shows_behind() {
     # Add commit to remote (via work dir)
     add_remote_commit "$E2E_TEMP_DIR/work/behind-test" "New remote commit"
 
-    # Fetch to update refs (status needs to see remote changes)
-    git -C "$TEST_PROJECTS_DIR/behind-test" fetch >/dev/null 2>&1
+    # Fetch from local test-fetch remote to update origin tracking refs offline
+    git -C "$TEST_PROJECTS_DIR/behind-test" fetch test-fetch >/dev/null 2>&1
+    git -C "$TEST_PROJECTS_DIR/behind-test" update-ref refs/remotes/origin/main refs/remotes/test-fetch/main 2>/dev/null || true
 
     init_test_config
     add_repo_to_config "behind-test"
@@ -223,8 +224,9 @@ test_status_shows_diverged() {
     # Add remote commit
     add_remote_commit "$E2E_TEMP_DIR/work/diverged-test" "Remote diverge"
 
-    # Fetch to see remote changes
-    git -C "$TEST_PROJECTS_DIR/diverged-test" fetch >/dev/null 2>&1
+    # Fetch from local test-fetch remote to update origin tracking refs offline
+    git -C "$TEST_PROJECTS_DIR/diverged-test" fetch test-fetch >/dev/null 2>&1
+    git -C "$TEST_PROJECTS_DIR/diverged-test" update-ref refs/remotes/origin/main refs/remotes/test-fetch/main 2>/dev/null || true
 
     init_test_config
     add_repo_to_config "diverged-test"
@@ -278,7 +280,8 @@ test_status_multiple_repos() {
 
     # Make multi2 behind
     add_remote_commit "$E2E_TEMP_DIR/work/multi2" "Remote commit"
-    git -C "$TEST_PROJECTS_DIR/multi2" fetch >/dev/null 2>&1
+    git -C "$TEST_PROJECTS_DIR/multi2" fetch test-fetch >/dev/null 2>&1
+    git -C "$TEST_PROJECTS_DIR/multi2" update-ref refs/remotes/origin/main refs/remotes/test-fetch/main 2>/dev/null || true
 
     # Make multi3 ahead
     add_local_commit "$TEST_PROJECTS_DIR/multi3" "Local commit"
@@ -322,6 +325,40 @@ test_status_no_fetch_uses_cache() {
 
     assert_contains "$output" "current" "--no-fetch shows current (not fetched)"
 
+    e2e_cleanup
+}
+
+test_status_requested_fetch_failure_is_visible() {
+    setup_status_env
+    local remote repo output rc=0 before
+    remote=$(create_remote_repo fetch-error)
+    repo=$(clone_to_projects "$remote" fetch-error)
+    git -C "$repo" remote set-url origin "$E2E_TEMP_DIR/missing-remote.git"
+    before=$(git -C "$repo" rev-parse HEAD)
+    init_test_config
+    add_repo_to_config fetch-error
+    output=$("$E2E_RU_SCRIPT" status --fetch --json --non-interactive 2> "$E2E_LOG_DIR/fetch-failure.stderr") || rc=$?
+    assert_equals 1 "$rc" "Failed requested fetch makes status fail"
+    assert_equals fetch_failed "$(jq -r '.data.repos[0].status' <<< "$output")" "Failure is typed in JSON"
+    assert_equals failed "$(jq -r '.data.repos[0].freshness' <<< "$output")" "Cached refs are not certified as fresh"
+    assert_equals "$before" "$(git -C "$repo" rev-parse HEAD)" "Status failure preserves HEAD"
+    # jq is optional: without it, the failed fetch must still fail status.
+    local nojq_bin="$E2E_TEMP_DIR/no-jq-bin" tool tool_path
+    mkdir -p "$nojq_bin"
+    for tool in bash git cat sed awk grep sort tr head tail cut mktemp mkdir rm mv cp ls date dirname basename \
+        wc find env uname id sleep tee xargs stat readlink touch chmod ln comm uniq paste diff cmp od printf rmdir \
+        ps hostname python3; do
+        tool_path=$(type -P "$tool") && ln -sf "$tool_path" "$nojq_bin/$tool"
+    done
+    rc=0
+    output=$(PATH="$E2E_MOCK_BIN:$nojq_bin" "$E2E_RU_SCRIPT" status --fetch --json --non-interactive 2> "$E2E_LOG_DIR/fetch-failure-nojq.stderr") || rc=$?
+    assert_equals 1 "$rc" "Without jq, a failed requested fetch still makes status fail"
+    assert_not_contains "$(cat "$E2E_LOG_DIR/fetch-failure-nojq.stderr")" "jq: command not found" "Status does not call a missing jq"
+    rc=0
+    output=$("$E2E_RU_SCRIPT" status --no-fetch --json --non-interactive 2> "$E2E_LOG_DIR/cached-status.stderr") || rc=$?
+    assert_equals 0 "$rc" "Explicit cached status succeeds without fetching"
+    assert_equals cached "$(jq -r '.data.repos[0].freshness' <<< "$output")" "No-fetch data is labeled cached"
+    e2e_preserve_on_failure
     e2e_cleanup
 }
 
@@ -484,6 +521,7 @@ run_test test_status_shows_diverged
 run_test test_status_shows_dirty
 run_test test_status_multiple_repos
 run_test test_status_no_fetch_uses_cache
+run_test test_status_requested_fetch_failure_is_visible
 run_test test_status_fetch_updates_refs
 run_test test_status_shows_missing
 run_test test_status_json_output
